@@ -7,7 +7,6 @@ use picky::signature::SignatureAlgorithm;
 use picky_asn1_x509::Certificate;
 
 use crate::negotiate::{NegotiatedProtocol, ProtocolConfig};
-use crate::secret::SecretPrivateKey;
 use crate::{Error, ErrorKind, Pku2u, Result};
 
 type SignFn = dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync;
@@ -17,10 +16,9 @@ pub struct Pku2uPrivateKey(Arc<SignFn>);
 
 impl Pku2uPrivateKey {
     pub fn new(private_key: PrivateKey) -> Self {
-        let private_key = SecretPrivateKey::new(private_key);
         Self::from_signer(move |data| {
             SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA1)
-                .sign(data, private_key.as_ref())
+                .sign(data, &private_key)
                 .map_err(|error| Error::new(ErrorKind::InternalError, format!("PKU2U signing failed: {error}")))
         })
     }

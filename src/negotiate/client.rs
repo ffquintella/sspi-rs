@@ -61,28 +61,17 @@ pub(crate) async fn initialize_security_context<'a>(
     }
 
     #[cfg(feature = "scard")]
-    if let Some(Some(CredentialsBuffers::SmartCard(identity))) = builder.credentials_handle {
-        use crate::NegotiatedProtocol;
+    if let Some(Some(CredentialsBuffers::SmartCard(identity))) = builder.credentials_handle
+        && matches!(&negotiate.protocol, NegotiatedProtocol::Ntlm(_))
+    {
+        use crate::kdc::detect_kdc_candidates;
+        use crate::kerberos::client::principal::get_client_principal_realm;
 
-        if let NegotiatedProtocol::Ntlm(_) = &negotiate.protocol {
-            // If the user provided smart card credentials, then they definitely want to use Kerberos,
-            // because NTLM does not support scard logon.
-
-            use crate::kerberos::client::principal::get_client_principal_realm;
-            use crate::{Kerberos, KerberosConfig, detect_kdc_url};
-
-            let username = identity.username.to_string();
-            let host = detect_kdc_url(&get_client_principal_realm(&username, ""))
-                .ok_or_else(|| Error::new(ErrorKind::NoAuthenticatingAuthority, "can not detect KDC url"))?;
-            debug!("Negotiate: try Kerberos");
-
-            let config = KerberosConfig {
-                kdc_url: Some(host),
-                client_computer_name: negotiate.client_computer_name.clone(),
-            };
-
-            negotiate.protocol = NegotiatedProtocol::Kerberos(Kerberos::new_client_from_config(config)?);
-        }
+        // UNTESTED: Smart-card logon requires Kerberos, so check that PKINIT reaches the second
+        // discovered KDC when the first is unreachable.
+        let realm = get_client_principal_realm(&identity.username.to_string(), "");
+        let candidates = detect_kdc_candidates(&realm);
+        negotiate.use_kerberos_candidates(realm, candidates)?;
     }
 
     // PKU2U contains its own SPNEGO/NEGOEX exchange. Wrapping it in this
@@ -95,9 +84,29 @@ pub(crate) async fn initialize_security_context<'a>(
             .await;
     }
 
+    // IAKERB does not support U2U mode, so we need to remove the `USE_SESSION_KEY` flag
+    // from the context requirements if the IAKERB is used.
+    if let NegotiatedProtocol::Kerberos(kerberos) = &negotiate.protocol
+        && kerberos.is_iakerb()
+    {
+        builder.context_requirements.remove(ClientRequestFlags::USE_SESSION_KEY);
+    }
+
     match negotiate.state {
         NegotiateState::Initial => {
-            if builder
+            if negotiate.is_remote_guard() {
+                if !matches!(&negotiate.protocol, NegotiatedProtocol::Kerberos(kerberos) if kerberos.is_remote_guard())
+                {
+                    return Err(Error::new(
+                        ErrorKind::InternalError,
+                        "remote credential guard context is not using Kerberos",
+                    ));
+                }
+
+                // The peer's mechListMIC protects the mechanism list against a downgrade.
+                negotiate.mic_needed = true;
+                negotiate.mic_verified = false;
+            } else if builder
                 .context_requirements
                 .contains(ClientRequestFlags::USE_SESSION_KEY)
                 || builder.context_requirements.contains(ClientRequestFlags::USE_DCE_STYLE)
@@ -162,6 +171,7 @@ pub(crate) async fn initialize_security_context<'a>(
 
             let mech_types = generate_mech_type_list(
                 matches!(&negotiate.protocol, NegotiatedProtocol::Kerberos(_)),
+                matches!(&negotiate.protocol, NegotiatedProtocol::Kerberos(kerberos) if kerberos.is_iakerb()),
                 negotiate.package_list.ntlm,
             )?;
 
@@ -224,8 +234,14 @@ pub(crate) async fn initialize_security_context<'a>(
                 .await?;
 
             if result.status == SecurityStatus::Ok {
+                let mech_list_mic = mech_list_mic.0.map(|token| token.0.0);
+                // If the server sent a `mechListMIC`, we should send it as well, even though it is optional for certain cases
+                // (e.g., when the selected mechanism is preferred by both the initiator or the acceptor).
+                if mech_list_mic.is_some() {
+                    negotiate.mic_needed = true;
+                }
+
                 if negotiate.mic_needed {
-                    let mech_list_mic = mech_list_mic.0.map(|token| token.0.0);
                     negotiate.verify_mic_token(mech_list_mic.as_deref())?;
                 }
 
@@ -287,6 +303,7 @@ pub(crate) async fn initialize_security_context<'a>(
 
             let mech_list_mic = mech_list_mic.0.map(|token| token.0.0);
             negotiate.verify_mic_token(mech_list_mic.as_deref())?;
+            negotiate.check_remote_guard_mic()?;
 
             let status = if negotiate.mic_verified {
                 negotiate.state = NegotiateState::Ok;

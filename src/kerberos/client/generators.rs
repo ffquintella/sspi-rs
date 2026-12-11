@@ -1,7 +1,6 @@
 use std::str::FromStr;
 
 use bitflags;
-use md5::{Digest, Md5};
 use picky_asn1::bit_string::BitString;
 use picky_asn1::date::GeneralizedTime;
 use picky_asn1::restricted_string::IA5String;
@@ -14,6 +13,7 @@ use picky_asn1_x509::oids;
 use picky_krb::constants::gss_api::AUTHENTICATOR_CHECKSUM_TYPE;
 use picky_krb::constants::key_usages::{
     AP_REP_ENC, AP_REQ_AUTHENTICATOR, KRB_PRIV_ENC_PART, TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
+    TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
 };
 use picky_krb::constants::types::{
     AD_AUTH_DATA_AP_OPTION_TYPE, AP_REP_MSG_TYPE, AP_REQ_MSG_TYPE, AS_REQ_MSG_TYPE, KERB_AP_OPTIONS_CBT, KRB_PRIV,
@@ -33,15 +33,17 @@ use picky_krb::messages::{
     KrbPrivMessage, TgsReq, TgtReq,
 };
 use rand::rngs::{StdRng, SysRng};
-use rand_core::{Rng as _, SeedableRng as _};
+use rand_core::{Rng, SeedableRng as _};
 use time::{Duration, OffsetDateTime};
 
 use crate::channel_bindings::ChannelBindings;
 use crate::crypto::compute_md5_channel_bindings_hash;
 use crate::kerberos::flags::{ApOptions as ApOptionsFlags, KdcOptions};
 use crate::kerberos::{DEFAULT_ENCRYPTION_TYPE, EncryptionParams, KERBEROS_VERSION};
-use crate::utils::parse_target_name;
-use crate::{ClientRequestFlags, Error, ErrorKind, Result, Secret};
+use crate::utils::{parse_target_name, trim_leading_zeros};
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
+
+use crate::{ClientRequestFlags, Error, ErrorKind, Result};
 
 /// Moved to [`super::principal::get_client_principal_name_type`].
 #[allow(
@@ -70,7 +72,6 @@ pub fn get_client_principal_realm(username: &str, domain: &str) -> String {
 }
 
 const TGT_TICKET_LIFETIME_DAYS: i64 = 3;
-const NONCE_LEN: usize = 4;
 /// [Microseconds](https://www.rfc-editor.org/rfc/rfc4120#section-5.2.4).
 /// The maximum microseconds value.
 ///
@@ -78,7 +79,6 @@ const NONCE_LEN: usize = 4;
 /// Microseconds    ::= INTEGER (0..999999)
 /// ```
 pub const MAX_MICROSECONDS: u32 = 999_999;
-const MD5_CHECKSUM_TYPE: [u8; 1] = [0x07];
 
 // Renewable, Canonicalize, and Renewable-ok are on by default
 // https://www.rfc-editor.org/rfc/rfc4120#section-5.4.1
@@ -118,7 +118,7 @@ pub(super) fn generate_tgt_req(sname: &[&str]) -> Result<TgtReq> {
 /// Parameters for generating pa-datas for [AsReq] message.
 #[derive(Debug)]
 pub struct GenerateAsPaDataOptions<'a> {
-    pub password: &'a str,
+    pub password: &'a SecretString,
     /// Salt for deriving the encryption key.
     ///
     /// The salt value should be extracted from the [KrbError] message.
@@ -130,17 +130,18 @@ pub struct GenerateAsPaDataOptions<'a> {
 
 /// Build the PA-ENC-TIMESTAMP pre-auth value, encrypting the current time with
 /// an already-derived long-term `key` of type `encryption_type`.
-fn encode_enc_timestamp_pa_data(key: &[u8], encryption_type: &CipherSuite) -> Result<PaData> {
+fn encode_enc_timestamp_pa_data(
+    key: &[u8],
+    encryption_type: &CipherSuite,
+    current_date: OffsetDateTime,
+) -> Result<PaData> {
     let cipher = encryption_type.cipher();
 
-    let current_date = OffsetDateTime::now_utc();
     let microseconds = current_date.microsecond().min(MAX_MICROSECONDS);
 
     let timestamp = PaEncTsEnc {
         patimestamp: ExplicitContextTag0::from(KerberosTime::from(GeneralizedTime::from(current_date))),
-        pausec: Optional::from(Some(ExplicitContextTag1::from(IntegerAsn1::from(
-            microseconds.to_be_bytes().to_vec(),
-        )))),
+        pausec: Optional::from(Some(ExplicitContextTag1::from(u32_to_asn1(microseconds)))),
     };
     let timestamp_bytes = picky_asn1_der::to_vec(&timestamp)?;
 
@@ -178,6 +179,13 @@ fn encode_pac_request_pa_data() -> Result<PaData> {
 
 #[instrument(level = "trace", ret, skip_all, fields(options.salt, options.enc_params, options.with_pre_auth))]
 pub fn generate_pa_datas_for_as_req(options: &GenerateAsPaDataOptions<'_>) -> Result<Vec<PaData>> {
+    generate_pa_datas_for_as_req_at(options, OffsetDateTime::now_utc())
+}
+
+pub(crate) fn generate_pa_datas_for_as_req_at(
+    options: &GenerateAsPaDataOptions<'_>,
+    timestamp: OffsetDateTime,
+) -> Result<Vec<PaData>> {
     let GenerateAsPaDataOptions {
         password,
         salt,
@@ -191,8 +199,8 @@ pub fn generate_pa_datas_for_as_req(options: &GenerateAsPaDataOptions<'_>) -> Re
         let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
         let key = encryption_type
             .cipher()
-            .generate_key_from_password(password.as_bytes(), salt)?;
-        pa_datas.push(encode_enc_timestamp_pa_data(&key, encryption_type)?);
+            .generate_key_from_password(password.expose_secret().as_bytes(), salt)?;
+        pa_datas.push(encode_enc_timestamp_pa_data(&key, encryption_type, timestamp)?);
     }
 
     pa_datas.push(encode_pac_request_pa_data()?);
@@ -205,7 +213,7 @@ pub fn generate_pa_datas_for_as_req(options: &GenerateAsPaDataOptions<'_>) -> Re
 #[derive(Debug)]
 pub struct GenerateKeytabPaDataOptions {
     /// Raw long-term key bytes.
-    pub key: Secret<Vec<u8>>,
+    pub key: SecretSlice<u8>,
     /// Kerberos encryption type of `key` (e.g. aes256-cts-hmac-sha1-96).
     pub key_enctype: CipherSuite,
     /// Flag that indicates whether to generate the PA-ENC-TIMESTAMP pa-data.
@@ -214,18 +222,70 @@ pub struct GenerateKeytabPaDataOptions {
 
 #[instrument(level = "trace", ret, skip_all, fields(options.key_enctype, options.with_pre_auth))]
 pub fn generate_pa_datas_for_as_req_with_key(options: &GenerateKeytabPaDataOptions) -> Result<Vec<PaData>> {
+    generate_pa_datas_for_as_req_with_key_at(options, OffsetDateTime::now_utc())
+}
+
+pub(crate) fn generate_pa_datas_for_as_req_with_key_at(
+    options: &GenerateKeytabPaDataOptions,
+    timestamp: OffsetDateTime,
+) -> Result<Vec<PaData>> {
     let mut pa_datas = Vec::new();
 
     if options.with_pre_auth {
         pa_datas.push(encode_enc_timestamp_pa_data(
-            options.key.as_ref(),
+            options.key.expose_secret(),
             &options.key_enctype,
+            timestamp,
         )?);
     }
 
     pa_datas.push(encode_pac_request_pa_data()?);
 
     Ok(pa_datas)
+}
+
+/// Generates a random KDC-REQ nonce in the positive `Int32` range.
+///
+/// Windows and MIT krb5 read the nonce as a signed `Int32`. Like MIT krb5 and Heimdal, the high bit
+/// is cleared so the value is the same whether a peer reads the nonce as signed or unsigned.
+pub(crate) fn generate_nonce(rng: &mut impl Rng) -> u32 {
+    rng.next_u32() & 0x7fff_ffff
+}
+
+/// Encodes a nonce as a minimal DER INTEGER in the `Int32` range.
+///
+/// The TGS-REQ authenticator checksum covers the DER encoded KDC-REQ-BODY and the Windows KDC
+/// verifies it against its own re-encoding of the body. A nonce that is not minimal DER makes the
+/// re-encoded body differ and the KDC fails the request with `KRB_AP_ERR_MODIFIED`.
+///
+/// The value is encoded as a signed `Int32`, the way Windows re-encodes the nonce. A nonce with the
+/// high bit set stays a 4-byte negative INTEGER, an unsigned encoding would add a fifth `00` octet
+/// and the Windows KDC rejects the request outright. Nonces from [generate_nonce] are positive and
+/// encode the same either way.
+pub(crate) fn nonce_to_asn1(nonce: u32) -> IntegerAsn1 {
+    IntegerAsn1::from_bytes_be_signed(nonce.to_be_bytes().to_vec())
+}
+
+/// Encodes an unsigned 32-bit value (microseconds, sequence number) as a minimal DER INTEGER.
+///
+/// The value is unsigned, so a value with the high bit set gets a leading `00` octet.
+/// [RFC 4120, Section 5.1](https://www.rfc-editor.org/rfc/rfc4120#section-5.1) requires the DER encoding.
+pub(crate) fn u32_to_asn1(value: u32) -> IntegerAsn1 {
+    IntegerAsn1::from_bytes_be_unsigned(value.to_be_bytes().to_vec())
+}
+
+/// Returns `true` if the nonce received from the KDC has the value of the nonce that the client sent.
+///
+/// The comparison is by value, so a KDC that echoes the INTEGER with redundant leading `00` octets is still accepted.
+pub(crate) fn nonce_values_match(received: &IntegerAsn1, expected: &IntegerAsn1) -> bool {
+    trim_leading_zeros(received.as_unsigned_bytes_be()) == trim_leading_zeros(expected.as_unsigned_bytes_be())
+}
+
+/// Returns `true` if the nonce received from the KDC is the `expected` one.
+///
+/// See [nonce_values_match].
+pub(crate) fn nonce_matches(received: &IntegerAsn1, expected: u32) -> bool {
+    nonce_values_match(received, &u32_to_asn1(expected))
 }
 
 /// Parameters for generating [AsReq].
@@ -235,7 +295,8 @@ pub struct GenerateAsReqOptions<'a> {
     pub username: &'a str,
     pub cname_type: u8,
     pub snames: &'a [&'a str],
-    pub nonce: &'a [u8],
+    /// KDC-REQ nonce, encoded with [nonce_to_asn1].
+    pub nonce: u32,
     pub hostname: &'a str,
     pub context_requirements: ClientRequestFlags,
 }
@@ -299,7 +360,7 @@ pub fn generate_as_req_kdc_body(options: &GenerateAsReqOptions<'_>) -> Result<Kd
         rtime: Optional::from(Some(ExplicitContextTag6::from(GeneralizedTimeAsn1::from(
             GeneralizedTime::from(expiration_date),
         )))),
-        nonce: ExplicitContextTag7::from(IntegerAsn1::from(nonce.to_vec())),
+        nonce: ExplicitContextTag7::from(nonce_to_asn1(*nonce)),
         etype: ExplicitContextTag8::from(Asn1SequenceOf::from(vec![
             IntegerAsn1::from(vec![CipherSuite::Aes256CtsHmacSha196.into()]),
             IntegerAsn1::from(vec![CipherSuite::Aes128CtsHmacSha196.into()]),
@@ -310,8 +371,12 @@ pub fn generate_as_req_kdc_body(options: &GenerateAsReqOptions<'_>) -> Result<Kd
     })
 }
 
-#[instrument(level = "debug", ret, skip_all)]
+// The returned request carries the encrypted timestamp, which is derived from the user's password
+// and allows guessing the password offline. Only `TRACE` logs it.
+#[instrument(level = "trace", ret, skip_all)]
 pub fn generate_as_req(pa_datas: Vec<PaData>, kdc_req_body: KdcReqBody) -> AsReq {
+    debug!(padata_count = pa_datas.len(), "Generating AS_REQ");
+
     AsReq::from(KdcReq {
         pvno: ExplicitContextTag1::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
         msg_type: ExplicitContextTag2::from(IntegerAsn1::from(vec![AS_REQ_MSG_TYPE])),
@@ -325,7 +390,7 @@ pub fn generate_as_req(pa_datas: Vec<PaData>, kdc_req_body: KdcReqBody) -> AsReq
 pub struct GenerateTgsReqOptions<'a> {
     pub realm: &'a str,
     pub service_principal: &'a str,
-    pub session_key: &'a Secret<Vec<u8>>,
+    pub session_key: &'a SecretSlice<u8>,
     /// [Ticket] extracted from the [AsRep] message.
     pub ticket: Ticket,
     /// [Authenticator] to be included in [TgsReq] pa-data.
@@ -365,8 +430,7 @@ pub fn generate_tgs_req(options: GenerateTgsReqOptions<'_>) -> Result<TgsReq> {
     }
 
     let mut rng = StdRng::try_from_rng(&mut SysRng)?;
-    let mut nonce = [0; NONCE_LEN];
-    rng.fill_bytes(&mut nonce);
+    let nonce = generate_nonce(&mut rng);
 
     let req_body = KdcReqBody {
         kdc_options: ExplicitContextTag0::from(KerberosFlags::from(BitString::with_bytes(
@@ -384,7 +448,7 @@ pub fn generate_tgs_req(options: GenerateTgsReqOptions<'_>) -> Result<TgsReq> {
         from: Optional::from(None),
         till: ExplicitContextTag5::from(GeneralizedTimeAsn1::from(GeneralizedTime::from(expiration_date))),
         rtime: Optional::from(None),
-        nonce: ExplicitContextTag7::from(IntegerAsn1::from(nonce.to_vec())),
+        nonce: ExplicitContextTag7::from(nonce_to_asn1(nonce)),
         etype: ExplicitContextTag8::from(Asn1SequenceOf::from(vec![
             IntegerAsn1::from(vec![CipherSuite::Aes256CtsHmacSha196.into()]),
             IntegerAsn1::from(vec![CipherSuite::Aes128CtsHmacSha196.into()]),
@@ -396,13 +460,22 @@ pub fn generate_tgs_req(options: GenerateTgsReqOptions<'_>) -> Result<TgsReq> {
         ),
     };
 
-    let mut md5 = Md5::new();
-    md5.update(&picky_asn1_der::to_vec(&req_body)?);
-    let checksum = md5.finalize();
+    // RFC 4120 (https://www.rfc-editor.org/rfc/rfc4120#section-3.3.2): the KDC verifies the authenticator checksum
+    // against the request body. The checksum is keyed with the TGT session key (key usage 6) and uses the checksum
+    // of the etype that encrypts the authenticator, so a KDC accepts it.
+    let encryption_type = enc_params.encryption_type.as_ref().unwrap_or(&DEFAULT_ENCRYPTION_TYPE);
+    let checksum_type = encryption_type.cipher().checksum_type();
+    let checksum = checksum_type.hasher().checksum(
+        session_key.expose_secret(),
+        TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR_CKSUM,
+        &picky_asn1_der::to_vec(&req_body)?,
+    )?;
 
     authenticator.0.cksum = Optional::from(Some(ExplicitContextTag3::from(Checksum {
-        cksumtype: ExplicitContextTag0::from(IntegerAsn1::from(MD5_CHECKSUM_TYPE.to_vec())),
-        checksum: ExplicitContextTag1::from(OctetStringAsn1::from(checksum.to_vec())),
+        cksumtype: ExplicitContextTag0::from(IntegerAsn1::from_bytes_be_signed(
+            u32::from(checksum_type).to_be_bytes().to_vec(),
+        )),
+        checksum: ExplicitContextTag1::from(OctetStringAsn1::from(checksum)),
     })));
 
     let pa_tgs_req =
@@ -577,7 +650,7 @@ pub struct EncKey {
     /// Encryption type.
     pub key_type: CipherSuite,
     /// Encryption key value.
-    pub key_value: Vec<u8>,
+    pub key_value: SecretSlice<u8>,
 }
 
 /// Input parameters for generating ApReq Authenticator.
@@ -600,16 +673,22 @@ pub struct GenerateAuthenticatorOptions<'a> {
 /// Generated ApReq Authenticator.
 #[instrument(level = "trace", ret)]
 pub fn generate_authenticator(options: GenerateAuthenticatorOptions<'_>) -> Result<Authenticator> {
+    generate_authenticator_at(options, OffsetDateTime::now_utc())
+}
+
+pub(crate) fn generate_authenticator_at(
+    options: GenerateAuthenticatorOptions<'_>,
+    current_date: OffsetDateTime,
+) -> Result<Authenticator> {
     let GenerateAuthenticatorOptions {
         kdc_rep,
         seq_num,
         sub_key,
         checksum,
         channel_bindings,
-        ..
+        extensions,
     } = options;
 
-    let current_date = OffsetDateTime::now_utc();
     let mut microseconds = current_date.microsecond();
     if microseconds > MAX_MICROSECONDS {
         microseconds = MAX_MICROSECONDS;
@@ -631,7 +710,7 @@ pub fn generate_authenticator(options: GenerateAuthenticatorOptions<'_>) -> Resu
         if checksum_type == AUTHENTICATOR_CHECKSUM_TYPE
             && let Some(channel_bindings) = channel_bindings
         {
-            if checksum_value.len() < 20 {
+            let Some(channel_binding_buf) = checksum_value.get_mut(4..20) else {
                 return Err(Error::new(
                     ErrorKind::InvalidParameter,
                     format!(
@@ -639,11 +718,20 @@ pub fn generate_authenticator(options: GenerateAuthenticatorOptions<'_>) -> Resu
                         checksum_value.len()
                     ),
                 ));
-            }
+            };
             // [Authenticator Checksum](https://datatracker.ietf.org/doc/html/rfc4121#section-4.1.1)
             // 4..19 - Channel binding information (19 inclusive).
-            checksum_value[4..20].copy_from_slice(&compute_md5_channel_bindings_hash(channel_bindings)?);
+            channel_binding_buf.copy_from_slice(&compute_md5_channel_bindings_hash(channel_bindings)?);
         }
+
+        for extension in extensions {
+            // Although RFC 6542 specifies big-endian encoding for the extension type and length,
+            // Windows implementation uses little-endian encoding.
+            checksum_value.extend_from_slice(&extension.extension_type.to_le_bytes());
+            checksum_value.extend_from_slice(&u32::try_from(extension.extension_value.len())?.to_le_bytes());
+            checksum_value.extend_from_slice(&extension.extension_value);
+        }
+
         Optional::from(Some(ExplicitContextTag3::from(Checksum {
             cksumtype: ExplicitContextTag0::from(IntegerAsn1::from(checksum_type)),
             checksum: ExplicitContextTag1::from(OctetStringAsn1::from(checksum_value)),
@@ -657,12 +745,12 @@ pub fn generate_authenticator(options: GenerateAuthenticatorOptions<'_>) -> Resu
         crealm: ExplicitContextTag1::from(kdc_rep.crealm.0.clone()),
         cname: ExplicitContextTag2::from(kdc_rep.cname.0.clone()),
         cksum,
-        cusec: ExplicitContextTag4::from(IntegerAsn1::from(microseconds.to_be_bytes().to_vec())),
+        cusec: ExplicitContextTag4::from(u32_to_asn1(microseconds)),
         ctime: ExplicitContextTag5::from(KerberosTime::from(GeneralizedTime::from(current_date))),
         subkey: Optional::from(sub_key.map(|EncKey { key_type, key_value }| {
             ExplicitContextTag6::from(EncryptionKey {
                 key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![key_type.into()])),
-                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(key_value)),
+                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(key_value.expose_secret().to_vec())),
             })
         })),
         seq_number: Optional::from(seq_num.map(|seq_num| {
@@ -674,7 +762,7 @@ pub fn generate_authenticator(options: GenerateAuthenticatorOptions<'_>) -> Resu
 
 #[instrument(level = "trace", skip_all, ret)]
 pub fn generate_ap_rep(
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     seq_number: Vec<u8>,
     enc_params: &EncryptionParams,
 ) -> Result<ApRep> {
@@ -685,7 +773,7 @@ pub fn generate_ap_rep(
 
     let enc_ap_rep_part = EncApRepPart::from(EncApRepPartInner {
         ctime: ExplicitContextTag0::from(KerberosTime::from(GeneralizedTime::from(current_date))),
-        cusec: ExplicitContextTag1::from(IntegerAsn1::from(microseconds.to_be_bytes().to_vec())),
+        cusec: ExplicitContextTag1::from(u32_to_asn1(microseconds)),
         subkey: Optional::from(None),
         seq_number: Optional::from(Some(ExplicitContextTag3::from(IntegerAsn1::from(seq_number)))),
     });
@@ -693,7 +781,8 @@ pub fn generate_ap_rep(
     let cipher = encryption_type.cipher();
 
     let encoded_enc_ap_rep_part = picky_asn1_der::to_vec(&enc_ap_rep_part)?;
-    let encrypted_enc_ap_rep_part = cipher.encrypt(session_key.as_ref(), AP_REP_ENC, &encoded_enc_ap_rep_part)?;
+    let encrypted_enc_ap_rep_part =
+        cipher.encrypt(session_key.expose_secret(), AP_REP_ENC, &encoded_enc_ap_rep_part)?;
 
     Ok(ApRep::from(ApRepInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
@@ -708,7 +797,7 @@ pub fn generate_ap_rep(
 
 pub fn generate_tgs_ap_req(
     ticket: Ticket,
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     authenticator: &Authenticator,
     enc_params: &EncryptionParams,
 ) -> Result<ApReq> {
@@ -717,7 +806,7 @@ pub fn generate_tgs_ap_req(
 
     let encoded_authenticator = picky_asn1_der::to_vec(&authenticator)?;
     let encrypted_authenticator = cipher.encrypt(
-        session_key.as_ref(),
+        session_key.expose_secret(),
         TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR,
         &encoded_authenticator,
     )?;
@@ -749,10 +838,10 @@ pub fn generate_tgs_ap_req(
     }))
 }
 
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", ret, skip_all)]
 pub fn generate_ap_req(
     ticket: Ticket,
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     authenticator: &Authenticator,
     enc_params: &EncryptionParams,
     options: ApOptionsFlags,
@@ -761,13 +850,13 @@ pub fn generate_ap_req(
     let cipher = encryption_type.cipher();
 
     let encoded_authenticator = picky_asn1_der::to_vec(&authenticator)?;
-    let encrypted_authenticator = cipher.encrypt(session_key.as_ref(), AP_REQ_AUTHENTICATOR, &encoded_authenticator)?;
+    let encrypted_authenticator = cipher.encrypt(
+        session_key.expose_secret(),
+        AP_REQ_AUTHENTICATOR,
+        &encoded_authenticator,
+    )?;
 
-    trace!(
-        plain = ?encoded_authenticator,
-        encrypted = ?encrypted_authenticator,
-        "AP_REQ authenticator",
-    );
+    trace!(encrypted = ?encrypted_authenticator, "AP_REQ authenticator");
 
     Ok(ApReq::from(ApReqInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
@@ -789,10 +878,10 @@ pub fn get_mech_list() -> MechTypeList {
     MechTypeList::from(vec![MechType::from(oids::ms_krb5()), MechType::from(oids::krb5())])
 }
 
-#[instrument(level = "trace", ret)]
+#[instrument(level = "trace", ret, skip_all)]
 pub fn generate_krb_priv_request(
     ticket: Ticket,
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     new_password: &[u8],
     authenticator: &Authenticator,
     enc_params: &EncryptionParams,
@@ -823,12 +912,8 @@ pub fn generate_krb_priv_request(
 
     let enc_part = cipher.encrypt(encryption_key, KRB_PRIV_ENC_PART, &encoded_krb_priv)?;
 
-    trace!(?encryption_key, ?encryption_type, "KRB_PRIV encryption params",);
-    trace!(
-        plain = ?encoded_krb_priv,
-        encrypted = ?enc_part,
-        "KRB_PRIV encrypted part",
-    );
+    trace!(?encryption_type, "KRB_PRIV encryption params",);
+    trace!(encrypted = ?enc_part, "KRB_PRIV encrypted part");
 
     let krb_priv = KrbPriv::from(KrbPrivInner {
         pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
@@ -849,8 +934,65 @@ pub fn generate_krb_priv_request(
 #[cfg(test)]
 mod tests {
     use picky_krb::constants::types::NT_PRINCIPAL;
+    use picky_krb::data_types::TicketInner;
 
     use super::*;
+    use crate::log_capture::LogCapture;
+
+    #[test]
+    fn nonce_is_minimal_der() {
+        for (nonce, expected) in [
+            // Previously sent verbatim, the Windows KDC failed these with KRB_AP_ERR_MODIFIED.
+            (0x0009_a792, vec![0x02, 0x03, 0x09, 0xa7, 0x92]),
+            (0x0000_0001, vec![0x02, 0x01, 0x01]),
+            (0x0000_0000, vec![0x02, 0x01, 0x00]),
+            (0x7fa0_b3df, vec![0x02, 0x04, 0x7f, 0xa0, 0xb3, 0xdf]),
+            (0x1234_5678, vec![0x02, 0x04, 0x12, 0x34, 0x56, 0x78]),
+            // A high bit must not add a fifth `00` octet, the Windows KDC rejects a nonce outside the
+            // `Int32` range.
+            (0x9abc_def0, vec![0x02, 0x04, 0x9a, 0xbc, 0xde, 0xf0]),
+            (0x8000_0000, vec![0x02, 0x04, 0x80, 0x00, 0x00, 0x00]),
+            (0xffff_ffff, vec![0x02, 0x01, 0xff]),
+            // Non-minimal negative, previously failed with KRB_AP_ERR_MODIFIED.
+            (0xffa0_b3df, vec![0x02, 0x03, 0xa0, 0xb3, 0xdf]),
+        ] {
+            assert_eq!(picky_asn1_der::to_vec(&nonce_to_asn1(nonce)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn generated_nonce_is_positive_int32() {
+        let mut rng = StdRng::seed_from_u64(0);
+        for _ in 0..10_000 {
+            let nonce = generate_nonce(&mut rng);
+            assert!(
+                i32::try_from(nonce).is_ok(),
+                "nonce {nonce:#x} does not fit in an Int32"
+            );
+        }
+    }
+
+    #[test]
+    fn as_req_kdc_body_nonce_is_minimal_der() {
+        for (nonce, expected) in [
+            (0x0009_a792, &[0xa7, 0x05, 0x02, 0x03, 0x09, 0xa7, 0x92][..]),
+            // An unrestricted random nonce (e.g. `next_u32()`) must stay within 4 octets.
+            (0x9abc_def0, &[0xa7, 0x06, 0x02, 0x04, 0x9a, 0xbc, 0xde, 0xf0][..]),
+        ] {
+            let body = generate_as_req_kdc_body(&GenerateAsReqOptions {
+                realm: "CRABKA.TEST",
+                username: "alice",
+                cname_type: NT_PRINCIPAL,
+                snames: &["krbtgt", "CRABKA.TEST"],
+                nonce,
+                hostname: "host",
+                context_requirements: ClientRequestFlags::empty(),
+            })
+            .expect("generate as-req body");
+
+            assert_eq!(picky_asn1_der::to_vec(&body.nonce).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn test_set_flags() {
@@ -908,13 +1050,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn option_structs_debug_output_does_not_contain_secrets() {
+        let password = SecretString::from("p4ssw0rd-9f2c");
+        let key = vec![0xA5_u8; 32];
+
+        let capture = LogCapture::start(tracing::Level::TRACE);
+        LogCapture::record_secret("password", password.expose_secret().as_bytes());
+        LogCapture::record_secret("sub-session key", &key);
+
+        let pa_data_options = GenerateAsPaDataOptions {
+            password: &password,
+            salt: b"EXAMPLE.COMuser".to_vec(),
+            enc_params: EncryptionParams::default_for_client(),
+            with_pre_auth: true,
+        };
+        let sub_key = EncKey {
+            key_type: CipherSuite::Aes256CtsHmacSha196,
+            key_value: key.clone().into(),
+        };
+        tracing::debug!(?pa_data_options, ?sub_key, "Dumping the options");
+
+        capture.assert_no_secrets();
+    }
+
     fn cname_components(username: &str) -> Vec<String> {
         let body = generate_as_req_kdc_body(&GenerateAsReqOptions {
             realm: "CRABKA.TEST",
             username,
             cname_type: NT_PRINCIPAL,
             snames: &["krbtgt", "CRABKA.TEST"],
-            nonce: &[0, 0, 0, 1],
+            nonce: 1,
             hostname: "host",
             context_requirements: ClientRequestFlags::empty(),
         })
@@ -969,5 +1135,98 @@ mod tests {
         .expect("generate keytab pa-datas");
         // PA-ENC-TIMESTAMP plus PA-PAC-REQUEST.
         assert_eq!(pa_datas.len(), 2);
+    }
+
+    #[test]
+    fn keytab_pa_data_uses_supplied_timestamp() {
+        let key = vec![0_u8; 32];
+        let timestamp = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap() + Duration::milliseconds(123);
+        let pa_datas = generate_pa_datas_for_as_req_with_key_at(
+            &GenerateKeytabPaDataOptions {
+                key: key.clone().into(),
+                key_enctype: CipherSuite::Aes256CtsHmacSha196,
+                with_pre_auth: true,
+            },
+            timestamp,
+        )
+        .unwrap();
+
+        let encrypted: EncryptedData = picky_asn1_der::from_bytes(&pa_datas[0].padata_data.0.0).unwrap();
+        let decrypted = CipherSuite::Aes256CtsHmacSha196
+            .cipher()
+            .decrypt(&key, PA_ENC_TIMESTAMP_KEY_USAGE, &encrypted.cipher.0.0)
+            .unwrap();
+        let decoded: PaEncTsEnc = picky_asn1_der::from_bytes(&decrypted).unwrap();
+        assert_eq!(
+            OffsetDateTime::try_from(decoded.patimestamp.0.0).unwrap(),
+            timestamp - Duration::milliseconds(123)
+        );
+        assert_eq!(decoded.pausec.0.unwrap().0.0, [0x01, 0xe0, 0x78]);
+    }
+
+    fn krb_string(value: &str) -> KerberosStringAsn1 {
+        KerberosStringAsn1::from(IA5String::from_string(value.to_owned()).unwrap())
+    }
+
+    fn principal() -> PrincipalName {
+        PrincipalName {
+            name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_PRINCIPAL])),
+            name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![krb_string("alice")])),
+        }
+    }
+
+    #[test]
+    fn krb_priv_request_does_not_trace_new_password_or_subkey() {
+        let new_password = b"hunter2-new-password";
+        let sub_key = vec![0xA5_u8; 32];
+        let session_key = SecretSlice::from(vec![0x5A_u8; 32]);
+
+        let ticket = Ticket::from(TicketInner {
+            tkt_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
+            realm: ExplicitContextTag1::from(krb_string("EXAMPLE.COM")),
+            sname: ExplicitContextTag2::from(principal()),
+            enc_part: ExplicitContextTag3::from(EncryptedData {
+                etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![18])),
+                kvno: Optional::from(None),
+                cipher: ExplicitContextTag2::from(OctetStringAsn1::from(vec![0x11; 16])),
+            }),
+        });
+        let authenticator = Authenticator::from(AuthenticatorInner {
+            authenticator_vno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
+            crealm: ExplicitContextTag1::from(krb_string("EXAMPLE.COM")),
+            cname: ExplicitContextTag2::from(principal()),
+            cksum: Optional::from(None),
+            cusec: ExplicitContextTag4::from(IntegerAsn1::from(vec![0])),
+            ctime: ExplicitContextTag5::from(KerberosTime::from(GeneralizedTime::from(
+                OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+            ))),
+            subkey: Optional::from(Some(ExplicitContextTag6::from(EncryptionKey {
+                key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![18])),
+                key_value: ExplicitContextTag1::from(OctetStringAsn1::from(sub_key.clone())),
+            }))),
+            seq_number: Optional::from(None),
+            authorization_data: Optional::from(None),
+        });
+        let enc_params = EncryptionParams {
+            encryption_type: Some(CipherSuite::Aes256CtsHmacSha196),
+            ..EncryptionParams::default_for_client()
+        };
+
+        let capture = LogCapture::start(tracing::Level::TRACE);
+        LogCapture::record_secret("new password", new_password);
+        LogCapture::record_secret("sub-session key", &sub_key);
+
+        generate_krb_priv_request(
+            ticket,
+            &session_key,
+            new_password,
+            &authenticator,
+            &enc_params,
+            1,
+            "HOST",
+        )
+        .expect("generate KRB_PRIV request");
+
+        capture.assert_no_secrets();
     }
 }

@@ -7,6 +7,7 @@ use std::io::{self, Read};
 use picky_asn1::wrapper::{ExplicitContextTag0, ExplicitContextTag1, IntegerAsn1, OctetStringAsn1};
 use picky_krb::constants::cred_ssp::TS_PASSWORD_CREDS;
 use picky_krb::credssp::{TsCredentials, TsPasswordCreds};
+use secrecy::{ExposeSecret, SecretBox};
 use widestring::Utf16String;
 
 use super::CredSspMode;
@@ -253,17 +254,37 @@ impl TsRequest {
     }
 }
 
+/// Returns the key specification the target machine must use to open the smart card key.
+///
+/// EC keys have no legacy key specification. The CNG key storage provider detects the real key type
+/// only if the requested specification is zero. Any other value is taken as is: `AT_KEYEXCHANGE`
+/// opens an EC key as a legacy key exchange key, and the logon that uses the credentials sent via
+/// CredSSP fails.
+#[cfg(feature = "scard")]
+fn smart_card_key_spec(certificate: &picky_asn1_x509::Certificate) -> u8 {
+    use picky_asn1_x509::PublicKey;
+    use picky_krb::constants::cred_ssp::AT_KEYEXCHANGE;
+
+    const AT_NONE: u8 = 0;
+
+    match certificate.tbs_certificate.subject_public_key_info.subject_public_key {
+        PublicKey::Ec(_) => AT_NONE,
+        _ => AT_KEYEXCHANGE,
+    }
+}
+
 #[instrument(ret, level = "debug")]
 #[cfg(feature = "scard")]
-fn write_smart_card_credentials(credentials: &crate::SmartCardIdentityBuffers) -> Result<Vec<u8>> {
+fn write_smart_card_credentials(credentials: &crate::SmartCardIdentityBuffers) -> Result<SecretBox<Vec<u8>>> {
     use picky_asn1::wrapper::{ExplicitContextTag2, ExplicitContextTag3, ExplicitContextTag4, Optional};
-    use picky_krb::constants::cred_ssp::AT_KEYEXCHANGE;
     use picky_krb::credssp::{TsCspDataDetail, TsSmartCardCreds};
 
+    let key_spec = smart_card_key_spec(&(&credentials.certificate).into());
+
     let smart_card_creds = TsSmartCardCreds {
-        pin: ExplicitContextTag0::from(OctetStringAsn1::from(credentials.pin.as_ref().0.to_bytes_le())),
+        pin: ExplicitContextTag0::from(OctetStringAsn1::from(credentials.pin.expose_secret().0.to_bytes_le())),
         csp_data: ExplicitContextTag1::from(TsCspDataDetail {
-            key_spec: ExplicitContextTag0::from(IntegerAsn1::from(vec![AT_KEYEXCHANGE])),
+            key_spec: ExplicitContextTag0::from(IntegerAsn1::from(vec![key_spec])),
             card_name: Optional::from(
                 credentials
                     .card_name
@@ -287,42 +308,65 @@ fn write_smart_card_credentials(credentials: &crate::SmartCardIdentityBuffers) -
         domain_hint: Optional::from(None),
     };
 
-    Ok(picky_asn1_der::to_vec(&smart_card_creds)?)
+    Ok(SecretBox::new(Box::new(picky_asn1_der::to_vec(&smart_card_creds)?)))
 }
 
 #[instrument(level = "trace", ret)]
 pub fn write_ts_credentials(credentials: &CredentialsBuffers, cred_ssp_mode: CredSspMode) -> Result<Vec<u8>> {
-    let (creds_type, encoded_credentials) = match credentials {
-        CredentialsBuffers::AuthIdentity(creds) => {
-            (TS_PASSWORD_CREDS, write_password_credentials(creds, cred_ssp_mode)?)
-        }
-        #[cfg(feature = "scard")]
-        CredentialsBuffers::SmartCard(creds) => (
-            picky_krb::constants::cred_ssp::TS_SMART_CARD_CREDS,
-            write_smart_card_credentials(creds)?,
-        ),
-        CredentialsBuffers::Keytab(_) => {
-            return Err(Error::new(
-                ErrorKind::UnsupportedPreAuth,
-                "keytab credentials are not supported in CredSSP",
-            ));
+    if cred_ssp_mode == CredSspMode::RemoteGuard {
+        // Never fall back to delegating the user's credentials.
+        return Err(Error::new(
+            ErrorKind::UnsupportedFunction,
+            "remote credential guard credentials are built from the authenticated Kerberos context",
+        ));
+    }
+
+    let (creds_type, encoded_credentials) = if cred_ssp_mode == CredSspMode::CredentialLess {
+        (
+            TS_PASSWORD_CREDS,
+            write_password_credentials(&AuthIdentityBuffers::default(), cred_ssp_mode)?,
+        )
+    } else {
+        match credentials {
+            CredentialsBuffers::AuthIdentity(creds) => {
+                (TS_PASSWORD_CREDS, write_password_credentials(creds, cred_ssp_mode)?)
+            }
+            #[cfg(feature = "scard")]
+            CredentialsBuffers::SmartCard(creds) => (
+                picky_krb::constants::cred_ssp::TS_SMART_CARD_CREDS,
+                write_smart_card_credentials(creds)?,
+            ),
+            CredentialsBuffers::Keytab(_) => {
+                return Err(Error::new(
+                    ErrorKind::UnsupportedPreAuth,
+                    "keytab credentials are not supported in CredSSP",
+                ));
+            }
         }
     };
 
     let ts_creds = TsCredentials {
         cred_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![creds_type])),
-        credentials: ExplicitContextTag1::from(OctetStringAsn1::from(encoded_credentials)),
+        credentials: ExplicitContextTag1::from(OctetStringAsn1::from(encoded_credentials.expose_secret().to_vec())),
     };
 
     Ok(picky_asn1_der::to_vec(&ts_creds)?)
 }
 
 #[instrument(ret, level = "debug")]
-fn write_password_credentials(credentials: &AuthIdentityBuffers, cred_ssp_mode: CredSspMode) -> io::Result<Vec<u8>> {
+fn write_password_credentials(
+    credentials: &AuthIdentityBuffers,
+    cred_ssp_mode: CredSspMode,
+) -> io::Result<SecretBox<Vec<u8>>> {
     let empty_identity = AuthIdentityBuffers::default();
     let identity = match cred_ssp_mode {
         CredSspMode::WithCredentials => credentials,
         CredSspMode::CredentialLess => &empty_identity,
+        CredSspMode::RemoteGuard => {
+            return Err(io::Error::other(
+                "password credentials are never sent in remote credential guard mode",
+            ));
+        }
     };
 
     let ts_credentials_len = sizeof_ts_credentials(identity)?;
@@ -338,9 +382,9 @@ fn write_password_credentials(credentials: &AuthIdentityBuffers, cred_ssp_mode: 
     /* [1] userName (OCTET STRING) */
     ber::write_sequence_octet_string(&mut buffer, 1, identity.user.as_bytes_le())?;
     /* [2] password (OCTET STRING) */
-    ber::write_sequence_octet_string(&mut buffer, 2, identity.password.as_ref().0.as_bytes_le())?;
+    ber::write_sequence_octet_string(&mut buffer, 2, identity.password.expose_secret().0.as_bytes_le())?;
 
-    Ok(buffer)
+    Ok(SecretBox::new(Box::new(buffer)))
 }
 
 fn read_password_credentials(data: impl AsRef<[u8]>) -> Result<AuthIdentityBuffers> {
@@ -355,7 +399,7 @@ fn read_password_credentials(data: impl AsRef<[u8]>) -> Result<AuthIdentityBuffe
     Ok(AuthIdentityBuffers {
         user: Utf16String::from_bytes_le(user_name.0.0)?,
         domain: Utf16String::from_bytes_le(domain_name.0.0)?,
-        password: ZeroizedUtf16String::from_bytes_le(password.0.0)?.into(),
+        password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.0.0)?)),
     })
 }
 
@@ -402,7 +446,7 @@ fn sizeof_ts_password_creds(identity: &AuthIdentityBuffers) -> io::Result<u16> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let password_len = identity
         .password
-        .as_ref()
+        .expose_secret()
         .0
         .as_bytes_le()
         .len()

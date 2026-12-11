@@ -6,9 +6,11 @@ use picky_krb::gss_api::MicToken;
 use serde::Serialize;
 
 use crate::kerberos::encryption_params::EncryptionParams;
-use crate::{Error, ErrorKind, Result, Secret};
+use secrecy::{ExposeSecret, SecretSlice};
 
-pub(super) fn serialize_message<T: ?Sized + Serialize>(v: &T) -> Result<Vec<u8>> {
+use crate::{Error, ErrorKind, Result};
+
+pub(crate) fn serialize_message<T: ?Sized + Serialize>(v: &T) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     // 4 bytes: length of the message
     data.write_all(&[0, 0, 0, 0])?;
@@ -23,6 +25,7 @@ pub(super) fn serialize_message<T: ?Sized + Serialize>(v: &T) -> Result<Vec<u8>>
 
 pub(crate) fn validate_mic_token(
     is_client: bool,
+    enforce_seq_number: bool,
     expected_seq_number: u64,
     raw_token: &[u8],
     params: &EncryptionParams,
@@ -33,7 +36,7 @@ pub(crate) fn validate_mic_token(
     let token = MicToken::decode(raw_token)?;
     let token_flags = token.flags;
 
-    if token.seq_num != expected_seq_number {
+    if enforce_seq_number && token.seq_num != expected_seq_number {
         return Err(Error::new(
             ErrorKind::InvalidToken,
             format!(
@@ -81,7 +84,7 @@ pub(crate) fn validate_mic_token(
     };
 
     let checksum = checksum_sha_aes(
-        key.as_ref(),
+        key.expose_secret(),
         key_usage,
         &payload,
         &params
@@ -101,7 +104,7 @@ pub(crate) fn generate_mic_token(
     is_client: bool,
     seq_number: u64,
     mut payload: Vec<u8>,
-    session_key: &Secret<Vec<u8>>,
+    session_key: &SecretSlice<u8>,
     aes_size: &AesSize,
 ) -> Result<Vec<u8>> {
     let (mic_token, key_usage) = if is_client {
@@ -114,7 +117,12 @@ pub(crate) fn generate_mic_token(
 
     payload.extend_from_slice(&mic_token.header());
 
-    mic_token.set_checksum(checksum_sha_aes(session_key.as_ref(), key_usage, &payload, aes_size)?);
+    mic_token.set_checksum(checksum_sha_aes(
+        session_key.expose_secret(),
+        key_usage,
+        &payload,
+        aes_size,
+    )?);
 
     let mut mic_token_raw = Vec::new();
     mic_token.encode(&mut mic_token_raw)?;

@@ -6,17 +6,144 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
-## [[0.21.4](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.21.3...sspi-v0.21.4)] - 2026-08-07
+## [[0.24.0](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.23.1...sspi-v0.24.0)] - 2026-12-10
+
+### <!-- 0 -->Security
+
+- Redact secrets from `DEBUG` logs and remove passwords and keys from affected `TRACE` logs.
+  Do not enable `TRACE` in production: it may expose unencrypted data. ([#792](https://github.com/Devolutions/sspi-rs/issues/792), [#789](https://github.com/Devolutions/sspi-rs/issues/789))
+- [**breaking**] Validate KDC certificates during smart-card authentication.
+  An explicitly supplied CA must verify the certificate; otherwise, verification uses the system store and logs a warning on failure by default.
+  For the FFI, provide a CA through `SSPI_SCARD_CA_CERT_DATA` or `SSPI_SCARD_CA_CERT_PATH`, or set `SSPI_SCARD_ENFORCE_CA` to `1` or `true` to require system-store verification. ([#794](https://github.com/Devolutions/sspi-rs/issues/794))
+
+### <!-- 1 -->Features
+
+- Discover multiple KDCs, honor DNS SRV ports and priority/weight, and fail over when a KDC is unreachable.
+  The responding KDC remains pinned for the exchange unless it stops responding. ([#698](https://github.com/Devolutions/sspi-rs/issues/698), [#798](https://github.com/Devolutions/sspi-rs/issues/798), [#822](https://github.com/Devolutions/sspi-rs/issues/822))
+- Add `detect_kdc_urls` to return all discovered KDC candidates; `detect_kdc_url` still returns the first. ([#698](https://github.com/Devolutions/sspi-rs/issues/698))
+- Authenticate credentials on the NTLM acceptor. ([#783](https://github.com/Devolutions/sspi-rs/issues/783))
+- Support ECDH smart-card logon with system-provided and emulated cards.
+  Emulated cards require the YubiKey Smart Card Minidriver on the target Windows server. ([#781](https://github.com/Devolutions/sspi-rs/issues/781), [#793](https://github.com/Devolutions/sspi-rs/issues/793))
+- Support Kerberos U2U with a keytab-only acceptor. ([#774](https://github.com/Devolutions/sspi-rs/issues/774))
+- Add the FFI `RustSspiSetHttpCallback` to use the host application's HTTP transport for KDC proxy requests.
+  Without a callback, the built-in transport remains in use. ([#807](https://github.com/Devolutions/sspi-rs/issues/807))
 
 ### <!-- 4 -->Bug Fixes
 
-- Remove unnecessary sequence number incrementation ([#717](https://github.com/Devolutions/sspi-rs/issues/717)) ([6d177082ed](https://github.com/Devolutions/sspi-rs/commit/6d177082edba57563f8be310ca4776673b247d82)) 
-
-- Accept `@` in down-level account names ([#719](https://github.com/Devolutions/sspi-rs/issues/719)) ([4878c50503](https://github.com/Devolutions/sspi-rs/commit/4878c50503b204bba95def66ca7d45e6d396f898)) 
+- Fix smart-card authentication against Windows Server 2016 KDCs that return `KDC_ERR_ETYPE_NOSUPP` during pre-authentication. ([#790](https://github.com/Devolutions/sspi-rs/issues/790))
+- Trust the system CA store for KDC proxy connections on iOS. ([#800](https://github.com/Devolutions/sspi-rs/issues/800))
+- [**breaking**] Correct Kerberos exchange encryption, ticket flags, validity times, nonce checks, and error handling to better align with RFC 4120. ([#795](https://github.com/Devolutions/sspi-rs/issues/795), [#796](https://github.com/Devolutions/sspi-rs/issues/796))
+- Preserve PKU2U message decoding with the updated Picky dependencies. ([#824](https://github.com/Devolutions/sspi-rs/issues/824))
 
 ### <!-- 7 -->Build
 
-- Move RustCrypto crates to stable and update picky ([#712](https://github.com/Devolutions/sspi-rs/issues/712)) ([847304fe35](https://github.com/Devolutions/sspi-rs/commit/847304fe35859a8aec401a50033e39df4c7235f4)) 
+- [**breaking**] Public secret-bearing APIs use `secrecy` 0.10 types; secret-bearing credential and configuration types no longer implement `PartialEq` or `Eq`.
+  Smart-card private keys use `SecretPrivateKey`. ([#823](https://github.com/Devolutions/sspi-rs/issues/823))
+- [**breaking**] Update `picky` to `=7.0.0-rc.31`; callers passing Picky keys or certificates must use the matching version. ([#824](https://github.com/Devolutions/sspi-rs/issues/824))
+- [**breaking**] Remove the `ring` feature from `sspi` and `sspi-ffi`; use the default `aws-lc-rs` TLS provider instead. ([#820](https://github.com/Devolutions/sspi-rs/issues/820))
+- Update `reqwest` to 0.13 and `rustls` to 0.23.48. ([#818](https://github.com/Devolutions/sspi-rs/issues/818))
+
+
+
+## [[0.23.1](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.23.0...sspi-v0.23.1)] - 2026-10-27
+
+### <!-- 0 -->Security
+
+- Add IAKerb client authentication through a server proxy with `KerberosConfig::new_with_iakerb`, allowing logon without direct KDC access. ([#751](https://github.com/Devolutions/sspi-rs/issues/751)) ([a738671298](https://github.com/Devolutions/sspi-rs/commit/a7386712984473147e9d94636859452b98a6fc8f))
+
+### <!-- 1 -->Features
+
+- [**breaking**] Add `CredSspMode::RemoteGuard` for Kerberos-only Remote Credential Guard logon using a direct KDC or KDC proxy; update exhaustive matches on `CredSspMode`. ([#778](https://github.com/Devolutions/sspi-rs/issues/778)) ([9b664dd014](https://github.com/Devolutions/sspi-rs/commit/9b664dd0140846fff4f2f21659c8f94d3c05a673))
+- Add `sspi::rcg::RemoteGuardSession` for one-time CredSSP context handoff, message protection, and redirected Kerberos operations; outbound Windows Kerberos authentication remains unverified. ([#778](https://github.com/Devolutions/sspi-rs/issues/778)) ([9b664dd014](https://github.com/Devolutions/sspi-rs/commit/9b664dd0140846fff4f2f21659c8f94d3c05a673))
+- Add opt-in redirected NTLMv2 authentication through `enable_remote_guard_ntlm`; it requires a fresh target logon and remains experimental. ([#778](https://github.com/Devolutions/sspi-rs/issues/778)) ([9b664dd014](https://github.com/Devolutions/sspi-rs/commit/9b664dd0140846fff4f2f21659c8f94d3c05a673))
+- Add `SspiCredSsp::new_client_with_mode` with the `tsssp` feature to select the CredSSP delegation mode explicitly. ([#778](https://github.com/Devolutions/sspi-rs/issues/778)) ([9b664dd014](https://github.com/Devolutions/sspi-rs/commit/9b664dd0140846fff4f2f21659c8f94d3c05a673))
+- Add `CredentialsBuffers::extract_password` to retrieve a password or smart-card PIN, returning an empty secret for keytab credentials. ([#751](https://github.com/Devolutions/sspi-rs/issues/751)) ([a738671298](https://github.com/Devolutions/sspi-rs/commit/a7386712984473147e9d94636859452b98a6fc8f))
+- [**breaking**] Rename `KerberosConfig::new` to `KerberosConfig::new_with_kdc_url`. ([#751](https://github.com/Devolutions/sspi-rs/issues/751)) ([a738671298](https://github.com/Devolutions/sspi-rs/commit/a7386712984473147e9d94636859452b98a6fc8f))
+- [**breaking**] Replace `KerberosConfig::kdc_url` with `kdc_resolution`; use `KdcResolution::KdcUrl(url)` for existing KDC configurations. ([#751](https://github.com/Devolutions/sspi-rs/issues/751)) ([a738671298](https://github.com/Devolutions/sspi-rs/commit/a7386712984473147e9d94636859452b98a6fc8f))
+- [**breaking**] Replace the top-level `KerberosState::TgtExchange`, `Preauthentication`, and `ApExchange` variants with `Client` and `Server` states and add `Failed`. ([#751](https://github.com/Devolutions/sspi-rs/issues/751)) ([a738671298](https://github.com/Devolutions/sspi-rs/commit/a7386712984473147e9d94636859452b98a6fc8f))
+- [**breaking**] Remove `Copy` from `KerberosState`; clone states explicitly where needed. ([#751](https://github.com/Devolutions/sspi-rs/issues/751)) ([a738671298](https://github.com/Devolutions/sspi-rs/commit/a7386712984473147e9d94636859452b98a6fc8f))
+- Update `picky` to `=7.0.0-rc.27`; consumers passing `picky` keys or certificates to `sspi` must use the matching version. ([#751](https://github.com/Devolutions/sspi-rs/issues/751)) ([a738671298](https://github.com/Devolutions/sspi-rs/commit/a7386712984473147e9d94636859452b98a6fc8f))
+
+### <!-- 4 -->Bug Fixes
+
+- Accept a local-machine qualifier before an already-qualified username, such as `.\AzureAD\user@example.com`, including when the domain is supplied separately as `.`. ([#767](https://github.com/Devolutions/sspi-rs/issues/767)) ([d87a57a704](https://github.com/Devolutions/sspi-rs/commit/d87a57a7042cbefd1f794a9c3657b33d3cee8037))
+- Accept Windows SPNEGO MIC tokens with sequence number zero on Kerberos clients while retaining checksum validation and acceptor sequence checks. ([#772](https://github.com/Devolutions/sspi-rs/issues/772)) ([08d8622794](https://github.com/Devolutions/sspi-rs/commit/08d862279488dcdd0030050d7047bef85686a57a))
+- Reuse the preauthentication salt when an AS-REP omits PA-ETYPE-INFO2, fixing password logons against MIT and Heimdal KDCs. ([#768](https://github.com/Devolutions/sspi-rs/issues/768)) ([cf91195338](https://github.com/Devolutions/sspi-rs/commit/cf91195338f62a8b01ca5024e06f97c150e03225))
+- Accept AS-REP encrypted parts tagged `EncTGSRepPart` as well as `EncASRepPart` for MIT KDC compatibility. ([#768](https://github.com/Devolutions/sspi-rs/issues/768)) ([cf91195338](https://github.com/Devolutions/sspi-rs/commit/cf91195338f62a8b01ca5024e06f97c150e03225))
+- Preserve explicitly empty salts and use the reply principal's default salt when PA-ETYPE-INFO2 omits the salt field. ([#777](https://github.com/Devolutions/sspi-rs/issues/777)) ([e7ec8e45fd](https://github.com/Devolutions/sspi-rs/commit/e7ec8e45fdd83ef91cd1d90a381892a3557ef8fc))
+- Reuse the negotiated preauthentication salt for password changes when the AS-REP omits its salt hint. ([#777](https://github.com/Devolutions/sspi-rs/issues/777)) ([e7ec8e45fd](https://github.com/Devolutions/sspi-rs/commit/e7ec8e45fdd83ef91cd1d90a381892a3557ef8fc))
+- Reuse the negotiated preauthentication salt when acquiring a password-backed user-to-user acceptor TGT. ([#777](https://github.com/Devolutions/sspi-rs/issues/777)) ([e7ec8e45fd](https://github.com/Devolutions/sspi-rs/commit/e7ec8e45fdd83ef91cd1d90a381892a3557ef8fc))
+- Accept both AS-REP encrypted-part tags in PKU2U session-key extraction. ([#777](https://github.com/Devolutions/sspi-rs/issues/777)) ([e7ec8e45fd](https://github.com/Devolutions/sspi-rs/commit/e7ec8e45fdd83ef91cd1d90a381892a3557ef8fc))
+- Require `picky-krb` 0.13.1 or later to fix PKU2U compilation with fresh dependency resolution. ([#786](https://github.com/Devolutions/sspi-rs/issues/786)) ([f740f00451](https://github.com/Devolutions/sspi-rs/commit/f740f004515f6c96f831a6056aab236233f63927))
+- Make `CredSspMode::CredentialLess` send empty password credentials for all authentication sources, including smart cards and keytabs. ([#778](https://github.com/Devolutions/sspi-rs/issues/778)) ([9b664dd014](https://github.com/Devolutions/sspi-rs/commit/9b664dd0140846fff4f2f21659c8f94d3c05a673))
+- Forward `SspiCredSsp` credential acquisition and custom identity installation to the inner authentication provider. ([#778](https://github.com/Devolutions/sspi-rs/issues/778)) ([9b664dd014](https://github.com/Devolutions/sspi-rs/commit/9b664dd0140846fff4f2f21659c8f94d3c05a673))
+- Reject changes to the `SspiCredSsp` target name during authentication. ([#778](https://github.com/Devolutions/sspi-rs/issues/778)) ([9b664dd014](https://github.com/Devolutions/sspi-rs/commit/9b664dd0140846fff4f2f21659c8f94d3c05a673))
+
+
+
+## [[0.23.0](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.22.1...sspi-v0.23.0)] - 2026-10-01
+
+### <!-- 1 -->Features
+
+- [**breaking**] Upgrade `winscard` to 0.4, so the public `From<winscard::Error> for sspi::Error` conversion now uses the `winscard` 0.4 error type ([#755](https://github.com/Devolutions/sspi-rs/issues/755)) ([37ebbb8dcd](https://github.com/Devolutions/sspi-rs/commit/37ebbb8dcd07de8bdbacf2662508683213d6590c))
+
+### <!-- 4 -->Bug Fixes
+
+- Encode the Kerberos KDC-REQ nonce as a minimal DER positive 32-bit integer, fixing intermittent `KRB_AP_ERR_MODIFIED` failures from Windows KDCs ([#759](https://github.com/Devolutions/sspi-rs/issues/759)) ([c724a94076](https://github.com/Devolutions/sspi-rs/commit/c724a940763a115f4458195663aba69c49c20b4f))
+- Accept AP-REP sequence numbers of any valid DER length, fixing intermittent mutual authentication failures against Windows acceptors ([#759](https://github.com/Devolutions/sspi-rs/issues/759)) ([c724a94076](https://github.com/Devolutions/sspi-rs/commit/c724a940763a115f4458195663aba69c49c20b4f))
+
+
+
+## [[0.22.1](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.22.0...sspi-v0.22.1)] - 2026-09-29
+
+### <!-- 4 -->Bug Fixes
+
+- Preserve the NTLM RC4 sealing state across MIC generation and verification ([#753](https://github.com/Devolutions/sspi-rs/issues/753)) ([5b2b137e13](https://github.com/Devolutions/sspi-rs/commit/5b2b137e13b6839790049727bdb742e967cb1248))
+
+  Generating or verifying a MIC no longer resets the NTLM RC4 sealing
+  handles, so a message sealed right after a MIC keeps the correct state.
+  CredSSP relies on this: it wraps `pubKeyAuth` after the initiator sends
+  its `mechListMIC` but before it verifies the acceptor's MIC, and the
+  previous reset dropped the advanced send state, corrupting the next
+  wrapped message. Sequence numbers are unchanged.
+
+- Recover from KDC clock skew during the Kerberos AS exchange ([#757](https://github.com/Devolutions/sspi-rs/issues/757)) ([24c9c52352](https://github.com/Devolutions/sspi-rs/commit/24c9c5235204174e8d64b685c7633794a07fcc68))
+
+  When a KDC rejects encrypted AS pre-authentication with
+  `KRB_AP_ERR_SKEW`, the client derives the KDC time offset from the
+  error's `stime`/`susec` and retries once; a second skew error or any
+  other error is returned as before. The offset is applied to password,
+  keytab, and smart-card pre-authentication timestamps, and to subsequent
+  TGS, AP, and password-change authenticators, so Kerberos logon succeeds
+  when the local clock differs from the KDC's.
+
+## [[0.22.0](https://github.com/Devolutions/sspi-rs/compare/sspi-v0.21.3...sspi-v0.22.0)] - 2026-09-15
+
+### <!-- 1 -->Features
+
+- Add PKU2U acceptor support with configurable additional credentials and trusted client and server certificates ([#733](https://github.com/Devolutions/sspi-rs/issues/733)) ([03ee8d0128](https://github.com/Devolutions/sspi-rs/commit/03ee8d012835d9d46f69a181e3b199427c7b0856))
+
+- Expose `Pku2uCredential` and `Pku2uPrivateKey` for PKU2U authentication configuration ([#733](https://github.com/Devolutions/sspi-rs/issues/733)) ([03ee8d0128](https://github.com/Devolutions/sspi-rs/commit/03ee8d012835d9d46f69a181e3b199427c7b0856))
+
+### <!-- 2 -->Improvements
+
+- [**breaking**] Make `credssp::ts_request::TsRequest::buffer_len()` return `Result<u16>` ([#721](https://github.com/Devolutions/sspi-rs/issues/721)) ([a9dfaec9b0](https://github.com/Devolutions/sspi-rs/commit/a9dfaec9b04ce06a487f6091890f9a1baf620005))
+
+- [**breaking**] Change `kerberos::MAX_SIGNATURE` and `kerberos::SECURITY_TRAILER` to `u8` ([#721](https://github.com/Devolutions/sspi-rs/issues/721)) ([a9dfaec9b0](https://github.com/Devolutions/sspi-rs/commit/a9dfaec9b04ce06a487f6091890f9a1baf620005))
+
+### <!-- 4 -->Bug Fixes
+
+- Preserve peer sequence numbers during Kerberos AP-REP and MIC validation ([#717](https://github.com/Devolutions/sspi-rs/issues/717)) ([6d177082ed](https://github.com/Devolutions/sspi-rs/commit/6d177082edba57563f8be310ca4776673b247d82))
+
+- Accept `@` in down-level account names ([#719](https://github.com/Devolutions/sspi-rs/issues/719)) ([4878c50503](https://github.com/Devolutions/sspi-rs/commit/4878c50503b204bba95def66ca7d45e6d396f898))
+
+- Map `ClientRequestFlags::EXTENDED_ERROR` and `ClientRequestFlags::IDENTIFY` to Kerberos GSS request flags ([#736](https://github.com/Devolutions/sspi-rs/issues/736)) ([0fb18798dd](https://github.com/Devolutions/sspi-rs/commit/0fb18798ddc40c487e0503631b93879c975af398))
+
+- Generate and validate Kerberos MICs using the negotiated AES key size ([#737](https://github.com/Devolutions/sspi-rs/issues/737)) ([7a3de33074](https://github.com/Devolutions/sspi-rs/commit/7a3de330748fd9f8848507765ec2824be5c56f40))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Raise the minimum supported Rust version to 1.93 ([#715](https://github.com/Devolutions/sspi-rs/issues/715)) ([5f85f13a15](https://github.com/Devolutions/sspi-rs/commit/5f85f13a15255cab1185801b64b0437fd9605a3f))
 
 
 

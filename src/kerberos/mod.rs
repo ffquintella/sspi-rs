@@ -2,6 +2,8 @@ pub mod client;
 pub mod config;
 mod encryption_params;
 pub mod flags;
+#[cfg(feature = "scard")]
+mod kdc_cert;
 mod messages;
 mod pa_datas;
 pub mod server;
@@ -9,7 +11,8 @@ pub mod server;
 mod tests;
 pub(crate) mod utils;
 
-use std::fmt::Debug;
+use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::sync::LazyLock;
 
 use picky_asn1::restricted_string::IA5String;
@@ -18,30 +21,38 @@ use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
 use picky_krb::crypto::{CipherSuite, DecryptWithoutChecksum, EncryptWithoutChecksum};
 use picky_krb::data_types::KerberosStringAsn1;
 use picky_krb::gss_api::WrapToken;
-use picky_krb::messages::KdcProxyMessage;
+use picky_krb::messages::{IAKerbCookie, KdcProxyMessage};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
+use secrecy::ExposeSecret;
+use time::{Duration, OffsetDateTime};
 use url::Url;
 
 pub use self::client::initialize_security_context;
-use self::config::KerberosConfig;
+use self::config::{KdcResolution, KerberosConfig};
 pub use self::encryption_params::EncryptionParams;
-pub use self::server::{ServerProperties, accept_security_context};
+pub use self::server::{AuthenticatorsCache, ClientPrincipal, ServerProperties, accept_security_context};
 use super::channel_bindings::ChannelBindings;
 use crate::builders::ChangePassword;
 use crate::generator::{
     GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, NetworkRequest,
     YieldPointLocal,
 };
+use crate::kerberos::client::KerberosClientState;
+use crate::kerberos::server::KerberosServerState;
 use crate::network_client::NetworkProtocol;
 #[cfg(feature = "scard")]
-use crate::pk_init::DhParameters;
+use crate::pk_init::KeyAgreement;
+/// Compatibility re-export; prefer the package-neutral [`crate::rcg`] module.
+#[doc(no_inline)]
+pub use crate::rcg as remote_guard;
+use crate::security_buffer::BufferSummaryExt as _;
 use crate::utils::{extract_encrypted_data, get_encryption_key, save_decrypted_data};
 use crate::{
     AcceptSecurityContextResult, AcquireCredentialsHandleResult, AuthIdentity, BufferType, ContextNames, ContextSizes,
     CredentialUse, Credentials, CredentialsBuffers, DecryptionFlags, Error, ErrorKind, PACKAGE_ID_NONE,
     PackageCapabilities, PackageInfo, Result, SecurityBuffer, SecurityBufferFlags, SecurityBufferRef,
-    SecurityPackageType, SecurityStatus, SessionKeys, Sspi, SspiEx, SspiImpl, detect_kdc_url,
+    SecurityPackageType, SecurityStatus, SessionKeys, Sspi, SspiEx, SspiImpl, detect_kdc_url, detect_kdc_urls, rcg,
 };
 
 pub const PKG_NAME: &str = "Kerberos";
@@ -77,12 +88,21 @@ pub static PACKAGE_INFO: LazyLock<PackageInfo> = LazyLock::new(|| PackageInfo {
     comment: String::from("Kerberos Security Package"),
 });
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone)]
 pub enum KerberosState {
-    TgtExchange,
-    Preauthentication,
-    ApExchange,
+    Client(Box<KerberosClientState>),
+    Server(KerberosServerState),
     Final,
+    #[default]
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredKdcs {
+    /// INVARIANT: The home realm starts as the discovery realm and changes only after a validated AS reply.
+    realm: String,
+    /// INVARIANT: Only untried candidates remain; an empty list permits fresh discovery.
+    remaining_urls: Vec<Url>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,60 +113,139 @@ pub struct Kerberos {
     pub(crate) encryption_params: EncryptionParams,
     pub(crate) seq_number: u32,
     pub(crate) realm: Option<String>,
-    pub(crate) kdc_url: Option<Url>,
     pub(crate) channel_bindings: Option<ChannelBindings>,
     #[cfg(feature = "scard")]
-    pub(crate) dh_parameters: Option<DhParameters>,
+    pub(crate) key_agreement: Option<KeyAgreement>,
     pub(crate) krb5_user_to_user: bool,
+    pub(crate) client_principal: Option<ClientPrincipal>,
     pub(crate) server: Option<Box<ServerProperties>>,
     pub(crate) remote_seq_number: u32,
+    /// KDC time minus local time, learned from a clock-skew error during AS pre-authentication.
+    pub(crate) clock_offset: Duration,
+    /// Opaque data, if sent by the server, must be copied verbatim into the next [`IAKerbProxyMessage`](picky_krb::gss_api::IAKerbProxyMessage).
+    pub(crate) iakerb_cookie: IAKerbCookie,
+    /// Transcript of the `IAKerb` `GSS-API` tokens exchanged between the client and the server.
+    pub(crate) iakerb_gss_transcript: Vec<u8>,
+    /// Remote Credential Guard state. `None` unless Remote Credential Guard was explicitly enabled.
+    pub(crate) remote_guard: Option<Box<rcg::RemoteGuardState>>,
+    /// KDC that last answered for a realm, keyed by the upper-cased realm name.
+    ///
+    /// Reused for the following messages of the same authentication and re-resolved only when it stops answering.
+    pub(crate) kdc_cache: HashMap<String, Url>,
+    discovered_kdcs: Option<DiscoveredKdcs>,
 }
 
 impl Kerberos {
+    /// Returns the client principal authenticated by the server side of this context.
+    ///
+    /// `None` on the client side and until the context is established.
+    /// Behind SPNEGO, the context is established before `Negotiate` checks the `mechListMIC` and the identities of the acceptor,
+    /// so read the principal through `Negotiate::client_principal` instead.
+    /// Unlike the `Username` from [`Sspi::query_context_names`], the name components and the realm keep the ticket's case.
+    pub fn client_principal(&self) -> Option<&ClientPrincipal> {
+        if matches!(self.state, KerberosState::Final) {
+            self.client_principal.as_ref()
+        } else {
+            None
+        }
+    }
+
     pub fn new_client_from_config(config: KerberosConfig) -> Result<Self> {
-        let kdc_url = config.kdc_url.clone();
         let mut rand = StdRng::try_from_rng(&mut SysRng)?;
 
         Ok(Self {
-            state: KerberosState::TgtExchange,
+            state: KerberosState::Client(Box::default()),
             config,
             auth_identity: None,
             encryption_params: EncryptionParams::default_for_client(),
             seq_number: rand.next_u32(),
             realm: None,
-            kdc_url,
             channel_bindings: None,
             #[cfg(feature = "scard")]
-            dh_parameters: None,
+            key_agreement: None,
             krb5_user_to_user: false,
+            client_principal: None,
             server: None,
             remote_seq_number: 0,
+            clock_offset: Duration::ZERO,
+            iakerb_cookie: None,
+            iakerb_gss_transcript: Vec::new(),
+            remote_guard: None,
+            kdc_cache: HashMap::new(),
+            discovered_kdcs: None,
         })
     }
 
     pub fn new_server_from_config(config: KerberosConfig, server_properties: ServerProperties) -> Result<Self> {
-        let kdc_url = config.kdc_url.clone();
         let mut rand = StdRng::try_from_rng(&mut SysRng)?;
 
         Ok(Self {
-            state: KerberosState::TgtExchange,
+            state: KerberosState::Server(KerberosServerState::TgtExchange),
             config,
             auth_identity: None,
             encryption_params: EncryptionParams::default_for_server(),
             seq_number: rand.next_u32(),
             realm: None,
-            kdc_url,
             channel_bindings: None,
             #[cfg(feature = "scard")]
-            dh_parameters: None,
+            key_agreement: None,
             krb5_user_to_user: false,
+            client_principal: None,
             server: Some(Box::new(server_properties)),
             remote_seq_number: 0,
+            clock_offset: Duration::ZERO,
+            iakerb_cookie: None,
+            iakerb_gss_transcript: Vec::new(),
+            remote_guard: None,
+            kdc_cache: HashMap::new(),
+            discovered_kdcs: None,
         })
+    }
+
+    pub(crate) fn with_discovered_kdcs(mut self, realm: String, urls: Vec<Url>) -> Self {
+        if !urls.is_empty() {
+            self.discovered_kdcs = Some(DiscoveredKdcs {
+                realm,
+                remaining_urls: urls,
+            });
+        }
+        self
+    }
+
+    fn finish_home_as_exchange(&mut self, client_realm: &str, service_realm: &str) -> String {
+        let mut home_realm = client_realm;
+        // The cleartext client realm must not select a new KDC for a Negotiate-discovered route.
+        if let Some(discovery) = &mut self.discovered_kdcs
+            && let Some(request_realm) = &self.realm
+            && discovery.realm.eq_ignore_ascii_case(request_realm)
+        {
+            let previous_key = request_realm.to_ascii_uppercase();
+            let canonical_key = service_realm.to_ascii_uppercase();
+            if previous_key != canonical_key
+                && let Some(kdc) = self.kdc_cache.remove(&previous_key)
+            {
+                self.kdc_cache.insert(canonical_key, kdc);
+            }
+            discovery.realm = service_realm.to_owned();
+            home_realm = service_realm;
+        }
+        let home_realm = home_realm.to_owned();
+        self.realm = Some(home_realm.clone());
+        home_realm
     }
 
     pub fn is_client(&self) -> bool {
         self.server.is_none()
+    }
+
+    pub fn is_iakerb(&self) -> bool {
+        matches!(self.config.kdc_resolution, KdcResolution::IAKerb)
+    }
+
+    pub(crate) fn current_kdc_time(&self) -> Result<OffsetDateTime> {
+        OffsetDateTime::now_utc()
+            .checked_add(self.clock_offset)
+            .ok_or_else(|| Error::new(ErrorKind::TimeSkew, "KDC clock offset is out of range"))
     }
 
     pub fn config(&self) -> &KerberosConfig {
@@ -160,42 +259,133 @@ impl Kerberos {
 
     #[instrument(level = "debug", ret, skip(self))]
     pub fn get_kdc(&self) -> Option<(String, Url)> {
-        let realm = self.realm.to_owned()?;
-        if let Some(kdc_url) = &self.kdc_url {
-            Some((realm, kdc_url.to_owned()))
-        } else {
-            let kdc_url = detect_kdc_url(&realm)?;
-            Some((realm, kdc_url))
+        match &self.config.kdc_resolution {
+            KdcResolution::IAKerb => None,
+            KdcResolution::KdcUrl(kdc_url) => {
+                let realm = self.realm.to_owned()?;
+                if let Some(kdc_url) = kdc_url {
+                    return Some((realm, kdc_url.to_owned()));
+                }
+                // The KDC that answered for the realm is preferred over the first detected candidate.
+                if let Some(pinned) = self.kdc_cache.get(&realm.to_ascii_uppercase()) {
+                    return Some((realm, pinned.clone()));
+                }
+                let kdc_url = detect_kdc_url(&realm)?;
+                Some((realm, kdc_url))
+            }
         }
     }
 
-    async fn send(&self, yield_point: &mut YieldPointLocal, data: &[u8]) -> Result<Vec<u8>> {
-        let (realm, kdc_url) = self
-            .get_kdc()
-            .ok_or_else(|| Error::new(ErrorKind::NoAuthenticatingAuthority, "No KDC server found"))?;
-        self.send_to(yield_point, &realm, kdc_url, data).await
+    async fn send(&mut self, yield_point: &mut YieldPointLocal, data: &[u8]) -> Result<Vec<u8>> {
+        let realm = self
+            .realm
+            .clone()
+            .ok_or_else(|| Error::new(ErrorKind::NoAuthenticatingAuthority, "no KDC server found"))?;
+        self.send_for_realm(yield_point, &realm, data).await
     }
 
-    /// Sends a Kerberos message to the KDC responsible for `realm`.
+    /// Sends a Kerberos message to the KDC responsible for `realm`, failing over across candidates.
     ///
-    /// The pinned `kdc_url` (e.g. from KDC proxy settings) is authoritative only for the client's
-    /// home realm. For cross-realm referrals, the target realm's KDC is resolved via
-    /// [`detect_kdc_url`], so that `SSPI_KDC_URL_<REALM>` environment overrides (and the system
-    /// krb5.conf / DNS SRV records) are honored for the referral hop. This lets a single auth
-    /// chase a referral into a child/trusted realm without changing the pinned home-realm KDC.
-    async fn send_for_realm(&self, yield_point: &mut YieldPointLocal, realm: &str, data: &[u8]) -> Result<Vec<u8>> {
-        let kdc_url = if self.realm.as_deref() == Some(realm) {
-            self.kdc_url.clone().or_else(|| detect_kdc_url(realm))
-        } else {
-            detect_kdc_url(realm)
+    /// See [`send_for_realm_with`](Self::send_for_realm_with); candidates come from [`detect_kdc_urls`].
+    pub(crate) async fn send_for_realm(
+        &mut self,
+        yield_point: &mut YieldPointLocal,
+        realm: &str,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.send_for_realm_with(yield_point, realm, data, detect_kdc_urls)
+            .await
+    }
+
+    /// Sends a Kerberos message to the KDC responsible for `realm`, resolving candidates with `detect`.
+    ///
+    /// The KDC that last answered for `realm` is reused across the messages of an authentication and is
+    /// re-resolved only if it stops answering.
+    /// Remaining Negotiate candidates for the home realm are tried before resolving fresh candidates.
+    /// When resolving, the candidates [`select_kdc_urls`] returns are tried in order.
+    /// Failover advances on any error from [`send_to`](Self::send_to), which is mostly a transport failure
+    /// (could not connect, no reply) but also covers errors such as an unsupported URL scheme.
+    /// Any reply from a KDC, including a KRB-ERROR, is a valid answer and is returned as-is.
+    async fn send_for_realm_with(
+        &mut self,
+        yield_point: &mut YieldPointLocal,
+        realm: &str,
+        data: &[u8],
+        detect: impl FnOnce(&str) -> Vec<Url>,
+    ) -> Result<Vec<u8>> {
+        let mut last_error = None;
+        let mut failed = HashSet::new();
+        // Realms are case-insensitive, so normalize the cache key to avoid duplicate entries.
+        let cache_key = realm.to_ascii_uppercase();
+
+        // Prefer the KDC that last answered for this realm (stickiness across messages).
+        if let Some(pinned) = self.kdc_cache.get(&cache_key).cloned() {
+            match self.send_to(yield_point, realm, pinned.clone(), data).await {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    warn!(kdc = %pinned, %error, realm, "Pinned KDC failed; re-resolving candidates");
+                    self.kdc_cache.remove(&cache_key);
+                    failed.insert(pinned);
+                    last_error = Some(error);
+                }
+            }
         }
-        .ok_or_else(|| {
+
+        let home = self.realm.as_deref();
+        let resolution = &self.config.kdc_resolution;
+        let is_discovered_home = self.discovered_kdcs.as_ref().is_some_and(|discovery| {
+            matches!(resolution, KdcResolution::KdcUrl(None))
+                && home.is_some_and(|home| home.eq_ignore_ascii_case(realm))
+                && discovery.realm.eq_ignore_ascii_case(realm)
+        });
+        let saved_candidates = self
+            .discovered_kdcs
+            .as_mut()
+            .filter(|_| is_discovered_home)
+            .map_or_else(Vec::new, |discovery| mem::take(&mut discovery.remaining_urls));
+        let candidate_lists = std::iter::once(saved_candidates).chain(std::iter::once_with(|| {
+            select_kdc_urls(realm, home, resolution, detect)
+        }));
+        for kdc_urls in candidate_lists {
+            let candidate_count = kdc_urls.len();
+            let mut candidates = kdc_urls.into_iter().enumerate();
+            while let Some((index, kdc_url)) = candidates.next() {
+                if failed.contains(&kdc_url) {
+                    continue;
+                }
+                match self.send_to(yield_point, realm, kdc_url.clone(), data).await {
+                    Ok(response) => {
+                        if is_discovered_home && let Some(discovery) = &mut self.discovered_kdcs {
+                            discovery.remaining_urls = candidates
+                                .map(|(_, url)| url)
+                                .filter(|url| *url != kdc_url && !failed.contains(url))
+                                .collect();
+                        }
+                        self.kdc_cache.insert(cache_key, kdc_url);
+                        return Ok(response);
+                    }
+                    Err(error) => {
+                        warn!(
+                            kdc = %kdc_url,
+                            %error,
+                            candidate = index + 1,
+                            candidate_count,
+                            realm,
+                            "KDC request failed; trying next candidate if available"
+                        );
+                        failed.insert(kdc_url);
+                        last_error = Some(error);
+                    }
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| {
             Error::new(
                 ErrorKind::NoAuthenticatingAuthority,
-                format!("No KDC server found for realm `{realm}`"),
+                format!("no KDC server found for realm `{realm}`"),
             )
-        })?;
-        self.send_to(yield_point, realm, kdc_url, data).await
+        }))
     }
 
     async fn send_to(
@@ -222,7 +412,8 @@ impl Kerberos {
                 yield_point.suspend(request).await
             }
             NetworkProtocol::Udp => {
-                if data.len() < 4 {
+                // First 4 bytes are message length and it’s not included when using UDP
+                let Some(data) = data.get(4..) else {
                     return Err(Error::new(
                         ErrorKind::InternalError,
                         format!(
@@ -230,13 +421,12 @@ impl Kerberos {
                             data.len()
                         ),
                     ));
-                }
+                };
 
-                // First 4 bytes are message length and it’s not included when using UDP
                 let request = NetworkRequest {
                     protocol,
                     url: kdc_url,
-                    data: data[4..].to_vec(),
+                    data: data.to_vec(),
                 };
                 yield_point.suspend(request).await
             }
@@ -270,17 +460,21 @@ impl Sspi for Kerberos {
         Ok(SecurityStatus::Ok)
     }
 
-    #[instrument(level = "debug", ret, fields(state = ?self.state), skip(self, _flags))]
+    #[instrument(level = "debug", ret, fields(state = ?self.state, buffers = ?message.summary()), skip_all)]
     fn encrypt_message(
         &mut self,
         _flags: crate::EncryptionFlags,
         message: &mut [SecurityBufferRef<'_>],
     ) -> Result<SecurityStatus> {
-        if self.state != KerberosState::Final {
+        if !matches!(self.state, KerberosState::Final) {
             return Err(Error::new(
                 ErrorKind::OutOfSequence,
                 format!("Kerberos context is not established: current state: {:?}", self.state),
             ));
+        }
+
+        if let Some(remote_guard) = self.remote_guard.as_deref_mut() {
+            return remote_guard.encrypt_message(message);
         }
 
         trace!(encryption_params = ?self.encryption_params);
@@ -337,7 +531,7 @@ impl Sspi for Kerberos {
             mut encrypted,
             confounder,
             ki: _,
-        } = cipher.encrypt_no_checksum(key.as_ref(), key_usage, &payload)?;
+        } = cipher.encrypt_no_checksum(key.expose_secret(), key_usage, &payload)?;
 
         // Find `Data` buffers (including `Data` buffers with the `READONLY_WITH_CHECKSUM` flag).
         let mut data_to_sign =
@@ -354,7 +548,7 @@ impl Sspi for Kerberos {
         data_to_sign.extend_from_slice(&vec![0; usize::from(self.encryption_params.ec)]);
         data_to_sign.extend_from_slice(&wrap_token.header());
 
-        let checksum = cipher.encryption_checksum(key.as_ref(), key_usage, &data_to_sign)?;
+        let checksum = cipher.encryption_checksum(key.expose_secret(), key_usage, &data_to_sign)?;
 
         encrypted.extend_from_slice(&checksum);
 
@@ -390,13 +584,17 @@ impl Sspi for Kerberos {
         Ok(SecurityStatus::Ok)
     }
 
-    #[instrument(level = "debug", ret, fields(state = ?self.state), skip(self))]
+    #[instrument(level = "debug", ret, fields(state = ?self.state, buffers = ?message.summary()), skip_all)]
     fn decrypt_message(&mut self, message: &mut [SecurityBufferRef<'_>]) -> Result<DecryptionFlags> {
-        if self.state != KerberosState::Final {
+        if !matches!(self.state, KerberosState::Final) {
             return Err(Error::new(
                 ErrorKind::OutOfSequence,
                 format!("Kerberos context is not established: current state: {:?}", self.state),
             ));
+        }
+
+        if let Some(remote_guard) = self.remote_guard.as_deref_mut() {
+            return remote_guard.decrypt_message(message);
         }
 
         trace!(encryption_params = ?self.encryption_params);
@@ -455,23 +653,49 @@ impl Sspi for Kerberos {
                     "integrity-only WRAP tokens are only supported for AES cipher suites",
                 )
             })?;
-            return decrypt_integrity_only_wrap(&wrap_token, key.as_ref(), &aes_size, key_usage, message);
+            return decrypt_integrity_only_wrap(&wrap_token, key.expose_secret(), &aes_size, key_usage, message);
         }
 
+        // The header inside the encrypted body repeats the outer header, with RRC zero (RFC 4121 §4.2.4).
+        let expected_header = WrapToken {
+            rrc: 0,
+            checksum: Vec::new(),
+            payload: None,
+            ..wrap_token.clone()
+        }
+        .header();
+
         let mut checksum = wrap_token.checksum;
+        if checksum.is_empty() {
+            return Err(Error::new(ErrorKind::DecryptFailure, "empty sealed WRAP token"));
+        }
+        // [RFC 4121 §4.2.5](https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.5): the receiver must honor
+        // the sender's RRC value, including values larger than the token.
+        //
         // [3.4.5.4.1 Kerberos Binding of GSS_WrapEx()](learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/e94b3acd-8415-4d0d-9786-749d0c39d550):
         // The trailing metadata H1 is rotated by RRC+EC bytes, which is different from RRC alone.
-        checksum.rotate_left((RRC + wrap_token.ec).into());
+        let rotation = (usize::from(wrap_token.rrc) + usize::from(wrap_token.ec)) % checksum.len();
+        checksum.rotate_left(rotation);
 
         let DecryptWithoutChecksum {
             plaintext: decrypted,
             confounder,
             checksum,
             ki: _,
-        } = cipher.decrypt_no_checksum(key.as_ref(), key_usage, &checksum)?;
+        } = cipher.decrypt_no_checksum(key.expose_secret(), key_usage, &checksum)?;
 
         if decrypted.len() < usize::from(wrap_token.ec) + WrapToken::header_len() {
             return Err(Error::new(ErrorKind::DecryptFailure, "decrypted data is too short"));
+        }
+
+        // The encrypted header is the last octets of the body. Its position does not depend on the outer EC,
+        // so an outer EC that moves the plaintext boundary is detected by this comparison.
+        let header_start = decrypted.len() - WrapToken::header_len();
+        if decrypted[header_start..] != expected_header {
+            return Err(Error::new(
+                ErrorKind::MessageAltered,
+                "the Wrap token header does not match the encrypted header",
+            ));
         }
 
         let plaintext_len = decrypted.len() - usize::from(wrap_token.ec) - WrapToken::header_len();
@@ -498,7 +722,7 @@ impl Sspi for Kerberos {
             });
         data_to_sign.extend_from_slice(wrap_token_header);
 
-        let calculated_checksum = cipher.encryption_checksum(key.as_ref(), key_usage, &data_to_sign)?;
+        let calculated_checksum = cipher.encryption_checksum(key.expose_secret(), key_usage, &data_to_sign)?;
 
         if calculated_checksum != checksum {
             return Err(picky_krb::crypto::KerberosCryptoError::IntegrityCheck.into());
@@ -513,18 +737,24 @@ impl Sspi for Kerberos {
     fn query_context_sizes(&mut self) -> Result<ContextSizes> {
         // We prevent users from calling `query_context_sizes` on a non-established security context
         // because it can lead to invalid values being returned.
-        if self.state != KerberosState::Final {
+        if !matches!(self.state, KerberosState::Final) {
             return Err(Error::new(
                 ErrorKind::OutOfSequence,
                 format!("Kerberos context is not established: current state: {:?}", self.state),
             ));
         }
 
+        let security_trailer = if self.remote_guard.is_some() {
+            u32::from(SECURITY_TRAILER)
+        } else {
+            u32::from(SECURITY_TRAILER) + u32::from(self.encryption_params.ec)
+        };
+
         Ok(ContextSizes {
             max_token: PACKAGE_INFO.max_token_len,
             max_signature: MAX_SIGNATURE.into(),
             block: 0,
-            security_trailer: u32::from(SECURITY_TRAILER) + u32::from(self.encryption_params.ec),
+            security_trailer,
         })
     }
 
@@ -573,6 +803,13 @@ impl Sspi for Kerberos {
 
     #[instrument(level = "debug", fields(state = ?self.state), skip(self))]
     fn query_context_session_key(&self) -> Result<SessionKeys> {
+        if self.remote_guard.is_some() {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFunction,
+                "the session key of a remote credential guard context cannot be exported",
+            ));
+        }
+
         Ok(SessionKeys {
             session_key: get_encryption_key(&self.encryption_params)?.clone(),
         })
@@ -727,7 +964,7 @@ impl<'a> Kerberos {
     }
 
     pub(crate) async fn accept_security_context_impl(
-        &'a mut self,
+        &mut self,
         yield_point: &mut YieldPointLocal,
         builder: crate::builders::FilledAcceptSecurityContext<'a, <Self as SspiImpl>::CredentialsHandle>,
     ) -> Result<AcceptSecurityContextResult> {
@@ -756,8 +993,25 @@ impl SspiEx for Kerberos {
     }
 
     fn verify_mic_token(&mut self, token: &[u8], data: &[u8], _: crate::private::Sealed) -> Result<()> {
+        if let Some(remote_guard) = self.remote_guard.as_deref_mut() {
+            return remote_guard.verify_mic(token, data).map_err(|mut error| {
+                error.description = format!("SPNEGO mechListMIC verification failed: {}", error.description);
+                error
+            });
+        }
+
+        // The sequence number verification is only enforced for the acceptor side.
+        // RFC 1964 §1.2.1 / RFC 4121 make sequence-number checking optional and tied to
+        // the `SEQUENCE_DETECT`/`REPLAY_DETECT` flags negotiated at context establishment.
+        // This client does not negotiate those flags.
+        // Additionally, Windows acceptor signs the SPNEGO mechListMIC with sequence number 0
+        // regardless of the AP-REP sequence number, so enforcing this on the initiator side
+        // breaks interop with the Windows implementation.
+        let enforce_sequence_number = !self.is_client();
+
         utils::validate_mic_token(
             self.is_client(),
+            enforce_sequence_number,
             self.remote_seq_number.into(),
             token,
             &self.encryption_params,
@@ -766,6 +1020,10 @@ impl SspiEx for Kerberos {
     }
 
     fn generate_mic_token(&mut self, data: &[u8], _: crate::private::Sealed) -> Result<Vec<u8>> {
+        if let Some(remote_guard) = self.remote_guard.as_deref_mut() {
+            return remote_guard.generate_mic(data);
+        }
+
         // Do not increment sequence number for MIC token if security context is not established.
         // We do not want to mess up the sequence number.
         let seq_number = if self.encryption_params.sub_session_key.is_some() {
@@ -793,8 +1051,33 @@ impl SspiEx for Kerberos {
     }
 }
 
+/// Chooses the ordered candidate KDC URLs for `target_realm`.
+///
+/// For the client's home realm, the resolution strategy decides: a configured KDC URL (e.g. a KDC proxy) is the
+/// sole candidate, an unset one falls back to `detect`, and IAKerb yields no candidate because the KDC is reached
+/// through the application server instead.
+/// Any other realm is a cross-realm referral hop and is always resolved via `detect`, which honors
+/// `SSPI_KDC_URL_<REALM>`, krb5.conf and DNS SRV records.
+/// `detect` is injected so the routing decision can be unit-tested without a live resolver.
+fn select_kdc_urls(
+    target_realm: &str,
+    home_realm: Option<&str>,
+    kdc_resolution: &KdcResolution,
+    detect: impl FnOnce(&str) -> Vec<Url>,
+) -> Vec<Url> {
+    if home_realm.is_some_and(|home| home.eq_ignore_ascii_case(target_realm)) {
+        match kdc_resolution {
+            KdcResolution::KdcUrl(Some(kdc_url)) => return vec![kdc_url.clone()],
+            KdcResolution::KdcUrl(None) => {}
+            KdcResolution::IAKerb => return Vec::new(),
+        }
+    }
+    detect(target_realm)
+}
+
 #[cfg(any(feature = "__test-data", test))]
 pub mod test_data {
+    use std::collections::HashMap;
     use std::time::Duration;
 
     use picky_asn1::restricted_string::IA5String;
@@ -805,9 +1088,22 @@ pub mod test_data {
     use picky_krb::data_types::{KerberosStringAsn1, PrincipalName};
     use picky_krb::gss_api::MechTypeList;
 
+    use secrecy::SecretBox;
+
     use super::{EncryptionParams, KerberosConfig, KerberosState};
     use crate::kerberos::ServerProperties;
-    use crate::{AuthIdentityBuffers, CredentialsBuffers, Kerberos, Secret, Utf16String, ZeroizedUtf16String};
+    use crate::kerberos::config::KdcResolution;
+    use crate::{AuthIdentityBuffers, CredentialsBuffers, Kerberos, Utf16String, ZeroizedUtf16String};
+
+    /// Layout of the U2U `mechToken` that a Windows SSPI initiator or FreeRDP sends, with example names.
+    /// The `TGT-REQ` is for `TERMSRV/VM1.example.com` and has `server-realm [3]`.
+    pub const TGT_REQ_TOKEN_WITH_REALM: &[u8] = &[
+        0x60, 0x50, 0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02, 0x03, 0x04, 0x00, 0x30, 0x40,
+        0xa0, 0x03, 0x02, 0x01, 0x05, 0xa1, 0x03, 0x02, 0x01, 0x10, 0xa2, 0x25, 0x30, 0x23, 0xa0, 0x03, 0x02, 0x01,
+        0x02, 0xa1, 0x1c, 0x30, 0x1a, 0x1b, 0x07, 0x54, 0x45, 0x52, 0x4d, 0x53, 0x52, 0x56, 0x1b, 0x0f, 0x56, 0x4d,
+        0x31, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0xa3, 0x0d, 0x1b, 0x0b, 0x45,
+        0x58, 0x41, 0x4d, 0x50, 0x4c, 0x45, 0x2e, 0x43, 0x4f, 0x4d,
+    ];
 
     const SESSION_KEY: &[u8] = &[
         21, 56, 207, 133, 152, 47, 177, 117, 223, 235, 169, 237, 173, 202, 11, 254, 142, 185, 237, 5, 97, 79, 112, 46,
@@ -821,14 +1117,11 @@ pub mod test_data {
     pub fn fake_client() -> Kerberos {
         Kerberos {
             state: KerberosState::Final,
-            config: KerberosConfig {
-                kdc_url: None,
-                client_computer_name: "hostname".into(),
-            },
+            config: KerberosConfig::new(KdcResolution::KdcUrl(None), "hostname".into()),
             auth_identity: Some(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
                 user: Utf16String::from_str("fake_user"),
                 domain: Utf16String::from_str("FAKE_DOMAIN"),
-                password: Secret::new(ZeroizedUtf16String(Utf16String::from_str("fake_password"))),
+                password: SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_str("fake_password")))),
             })),
             encryption_params: EncryptionParams {
                 encryption_type: Some(CipherSuite::Aes256CtsHmacSha196),
@@ -840,13 +1133,19 @@ pub mod test_data {
             },
             seq_number: 1234,
             realm: None,
-            kdc_url: None,
             channel_bindings: None,
             #[cfg(feature = "scard")]
-            dh_parameters: None,
+            key_agreement: None,
             krb5_user_to_user: false,
+            client_principal: None,
             server: None,
             remote_seq_number: 0,
+            clock_offset: time::Duration::ZERO,
+            iakerb_cookie: None,
+            iakerb_gss_transcript: Vec::new(),
+            remote_guard: None,
+            kdc_cache: HashMap::new(),
+            discovered_kdcs: None,
         }
     }
 
@@ -872,10 +1171,7 @@ pub mod test_data {
     pub fn fake_server() -> Kerberos {
         Kerberos {
             state: KerberosState::Final,
-            config: KerberosConfig {
-                kdc_url: None,
-                client_computer_name: "hostname".into(),
-            },
+            config: KerberosConfig::new(KdcResolution::KdcUrl(None), "hostname".into()),
             auth_identity: None,
             encryption_params: EncryptionParams {
                 encryption_type: Some(CipherSuite::Aes256CtsHmacSha196),
@@ -887,13 +1183,377 @@ pub mod test_data {
             },
             seq_number: 0,
             realm: None,
-            kdc_url: None,
             channel_bindings: None,
             #[cfg(feature = "scard")]
-            dh_parameters: None,
+            key_agreement: None,
             krb5_user_to_user: false,
+            client_principal: None,
             server: Some(Box::new(fake_server_properties())),
             remote_seq_number: 0,
+            clock_offset: time::Duration::ZERO,
+            iakerb_cookie: None,
+            iakerb_gss_transcript: Vec::new(),
+            remote_guard: None,
+            kdc_cache: HashMap::new(),
+            discovered_kdcs: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod select_kdc_urls_tests {
+    use url::Url;
+
+    use super::select_kdc_urls;
+    use crate::KdcResolution;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn home_realm_with_configured_kdc_uses_only_the_configured_url() {
+        let configured = url("tcp://home-dc.rjm.local:88");
+        let resolution = KdcResolution::KdcUrl(Some(configured.clone()));
+        let result = select_kdc_urls("RJM.LOCAL", Some("RJM.LOCAL"), &resolution, |_| {
+            panic!("detection must not run for the configured home realm")
+        });
+        assert_eq!(result, vec![configured]);
+    }
+
+    #[test]
+    fn home_realm_match_is_case_insensitive() {
+        let configured = url("tcp://home-dc.rjm.local:88");
+        let resolution = KdcResolution::KdcUrl(Some(configured.clone()));
+        let result = select_kdc_urls("rjm.local", Some("RJM.LOCAL"), &resolution, |_| {
+            panic!("a case-only difference is still the home realm; detection must not run")
+        });
+        assert_eq!(result, vec![configured]);
+    }
+
+    #[test]
+    fn referral_realm_ignores_configured_kdc_and_uses_detection() {
+        let configured = url("tcp://home-dc.rjm.local:88");
+        let detected = url("tcp://child-dc.dev.rjm.local:88");
+        let resolution = KdcResolution::KdcUrl(Some(configured));
+        let result = select_kdc_urls("DEV.RJM.LOCAL", Some("RJM.LOCAL"), &resolution, |realm| {
+            assert_eq!(realm, "DEV.RJM.LOCAL");
+            vec![detected.clone()]
+        });
+        assert_eq!(result, vec![detected]);
+    }
+
+    #[test]
+    fn home_realm_without_configured_kdc_falls_back_to_detection() {
+        // Detection may yield several KDCs; their order is preserved for failover.
+        let detected = vec![url("tcp://dc1.rjm.local:88"), url("tcp://dc2.rjm.local:88")];
+        let result = select_kdc_urls("RJM.LOCAL", Some("RJM.LOCAL"), &KdcResolution::KdcUrl(None), |_| {
+            detected.clone()
+        });
+        assert_eq!(result, detected);
+    }
+
+    #[test]
+    fn iakerb_home_realm_has_no_kdc_candidate() {
+        let result = select_kdc_urls("RJM.LOCAL", Some("RJM.LOCAL"), &KdcResolution::IAKerb, |_| {
+            panic!("IAKerb reaches the KDC through the application server; detection must not run")
+        });
+        assert!(result.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod kdc_failover_tests {
+    use url::Url;
+
+    use super::Kerberos;
+    use super::test_data::fake_client;
+    use crate::generator::{Generator, GeneratorState, NetworkRequest};
+    use crate::{Error, ErrorKind};
+
+    const REALM: &str = "EXAMPLE.COM";
+    const DC1: &str = "tcp://dc1.example.com:88";
+    const DC2: &str = "tcp://dc2.example.com:88";
+    const DC3: &str = "tcp://dc3.example.com:88";
+    // Any length-prefixed message will do: the fake network never parses it.
+    const REQUEST: &[u8] = &[0, 0, 0, 2, 0x30, 0x00];
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    /// Fake KDC network: unreachable KDCs fail with an error naming them, the others reply with their own URL.
+    #[derive(Default)]
+    struct FakeNetwork {
+        unreachable: Vec<Url>,
+        requests: Vec<Url>,
+    }
+
+    impl FakeNetwork {
+        fn unreachable(kdcs: &[&str]) -> Self {
+            Self {
+                unreachable: kdcs.iter().map(|kdc| url(kdc)).collect(),
+                requests: Vec::new(),
+            }
+        }
+
+        fn respond(&mut self, request: &NetworkRequest) -> crate::Result<Vec<u8>> {
+            self.requests.push(request.url.clone());
+            if self.unreachable.contains(&request.url) {
+                Err(Error::new(
+                    ErrorKind::NoAuthenticatingAuthority,
+                    format!("{} is unreachable", request.url),
+                ))
+            } else {
+                Ok(request.url.as_str().as_bytes().to_vec())
+            }
+        }
+
+        fn requests(&self) -> Vec<&str> {
+            self.requests.iter().map(Url::as_str).collect()
+        }
+    }
+
+    /// Drives one `send_for_realm_with` call to completion against `network`, resolving to `candidates`.
+    fn send(kerberos: &mut Kerberos, network: &mut FakeNetwork, candidates: &[&str]) -> crate::Result<Vec<u8>> {
+        send_in_realm(kerberos, network, REALM, candidates)
+    }
+
+    fn send_in_realm(
+        kerberos: &mut Kerberos,
+        network: &mut FakeNetwork,
+        realm: &str,
+        candidates: &[&str],
+    ) -> crate::Result<Vec<u8>> {
+        let candidates: Vec<Url> = candidates.iter().map(|kdc| url(kdc)).collect();
+        let mut generator: Generator<'_, NetworkRequest, crate::Result<Vec<u8>>, crate::Result<Vec<u8>>> =
+            Generator::new(move |mut yield_point| async move {
+                kerberos
+                    .send_for_realm_with(&mut yield_point, realm, REQUEST, move |lookup_realm| {
+                        assert_eq!(lookup_realm, realm);
+                        candidates
+                    })
+                    .await
+            });
+
+        let mut state = generator.start();
+        loop {
+            match state {
+                GeneratorState::Suspended(request) => state = generator.resume(network.respond(&request)),
+                GeneratorState::Completed(result) => return result,
+            }
+        }
+    }
+
+    fn pinned(kerberos: &Kerberos) -> Option<&str> {
+        kerberos.kdc_cache.get(REALM).map(Url::as_str)
+    }
+
+    // oracle: mutant the password change takes the first detected KDC after another one answered the AS exchange
+    #[test]
+    fn get_kdc_returns_the_kdc_that_answered_for_the_realm() {
+        let mut kerberos = fake_client();
+        kerberos.realm = Some(REALM.to_owned());
+        kerberos.kdc_cache.insert(REALM.to_owned(), url(DC2));
+
+        let (realm, kdc) = kerberos.get_kdc().unwrap();
+
+        assert_eq!(realm, REALM);
+        assert_eq!(kdc, url(DC2));
+    }
+
+    // oracle: mutant failover stops at the first candidate that answers
+    #[test]
+    fn first_answering_candidate_is_pinned_and_the_rest_are_not_tried() {
+        let mut kerberos = fake_client();
+        let mut network = FakeNetwork::default();
+
+        let response = send(&mut kerberos, &mut network, &[DC1, DC2]).unwrap();
+
+        assert_eq!(response, DC1.as_bytes());
+        assert_eq!(network.requests(), [DC1]);
+        assert_eq!(pinned(&kerberos), Some(DC1));
+    }
+
+    // oracle: mutant failover skips an unreachable candidate and pins the one that answers
+    #[test]
+    fn unreachable_candidate_fails_over_to_the_next_which_is_pinned() {
+        let mut kerberos = fake_client();
+        let mut network = FakeNetwork::unreachable(&[DC1]);
+
+        let response = send(&mut kerberos, &mut network, &[DC1, DC2]).unwrap();
+
+        assert_eq!(response, DC2.as_bytes());
+        assert_eq!(network.requests(), [DC1, DC2]);
+        assert_eq!(pinned(&kerberos), Some(DC2));
+    }
+
+    // oracle: regression RDMW-24975
+    #[test]
+    fn first_home_request_reuses_negotiate_candidates_even_if_rediscovery_is_empty() {
+        let mut kerberos = fake_client().with_discovered_kdcs(REALM.to_owned(), vec![url(DC1)]);
+        kerberos.realm = Some(REALM.to_owned());
+        let mut network = FakeNetwork::default();
+
+        send(&mut kerberos, &mut network, &[]).unwrap();
+
+        assert_eq!(network.requests(), [DC1]);
+    }
+
+    // oracle: mutant an unrelated request consumes the Negotiate candidate list.
+    #[test]
+    fn another_realm_does_not_use_the_negotiate_candidates() {
+        let mut kerberos = fake_client().with_discovered_kdcs(REALM.to_owned(), vec![url(DC1)]);
+        kerberos.realm = Some("OTHER.EXAMPLE".to_owned());
+        let mut network = FakeNetwork::default();
+
+        send(&mut kerberos, &mut network, &[DC2]).unwrap();
+        assert_eq!(network.requests(), [DC2]);
+
+        kerberos.kdc_cache.clear();
+        kerberos.realm = Some(REALM.to_owned());
+        send(&mut kerberos, &mut network, &[]).unwrap();
+        assert_eq!(network.requests(), [DC2, DC1]);
+    }
+
+    // oracle: mutant the cleartext client realm selects the KDC route after the AS exchange.
+    #[test]
+    fn as_reply_only_carries_candidates_to_the_authenticated_realm() {
+        let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1)]);
+        kerberos.realm = Some("EXAMPLE".to_owned());
+        kerberos.kdc_cache.insert("EXAMPLE".to_owned(), url(DC1));
+        let realm = kerberos.finish_home_as_exchange("OTHER.EXAMPLE", REALM);
+        let mut network = FakeNetwork::default();
+
+        assert_eq!(realm, REALM);
+        send(&mut kerberos, &mut network, &[]).unwrap();
+
+        assert_eq!(network.requests(), [DC1]);
+    }
+
+    // oracle: mutant a later AS exchange loses the home binding established by the first one.
+    #[test]
+    fn repeated_as_exchange_keeps_the_authenticated_home_binding() {
+        let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1)]);
+        kerberos.realm = Some("EXAMPLE".to_owned());
+        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", &[]).unwrap();
+        assert_eq!(kerberos.finish_home_as_exchange(REALM, REALM), REALM);
+
+        send(&mut kerberos, &mut FakeNetwork::default(), &[]).unwrap();
+        assert_eq!(kerberos.finish_home_as_exchange("OTHER.EXAMPLE", REALM), REALM);
+        assert_eq!(kerberos.get_kdc().unwrap(), (REALM.to_owned(), url(DC1)));
+    }
+
+    // oracle: spec MS-KILE §3.1.5.7
+    #[test]
+    fn home_route_accepts_case_only_differences_in_the_as_reply() {
+        let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1)]);
+        kerberos.realm = Some("EXAMPLE".to_owned());
+        kerberos.kdc_cache.insert("EXAMPLE".to_owned(), url(DC1));
+        let realm = kerberos.finish_home_as_exchange(&REALM.to_ascii_lowercase(), REALM);
+        let mut network = FakeNetwork::default();
+
+        assert_eq!(realm, REALM);
+        send(&mut kerberos, &mut network, &[]).unwrap();
+
+        assert_eq!(network.requests(), [DC1]);
+    }
+
+    // oracle: mutant canonicalizing discards the KDCs not tried during the AS exchange.
+    #[test]
+    fn failed_home_pin_tries_remaining_candidates_after_canonicalization() {
+        let mut kerberos = fake_client().with_discovered_kdcs("EXAMPLE".to_owned(), vec![url(DC1), url(DC2)]);
+        kerberos.realm = Some("EXAMPLE".to_owned());
+        send_in_realm(&mut kerberos, &mut FakeNetwork::default(), "EXAMPLE", &[]).unwrap();
+        kerberos.finish_home_as_exchange(REALM, REALM);
+        let mut network = FakeNetwork::unreachable(&[DC1]);
+
+        send(&mut kerberos, &mut network, &[DC3]).unwrap();
+
+        assert_eq!(network.requests(), [DC1, DC2]);
+    }
+
+    // oracle: mutant exhausted Negotiate candidates mask fresh discovery or are retried in the same request.
+    #[test]
+    fn exhausted_home_candidates_allow_fresh_discovery() {
+        let mut kerberos = fake_client().with_discovered_kdcs(REALM.to_owned(), vec![url(DC1), url(DC2)]);
+        kerberos.realm = Some(REALM.to_owned());
+        send(&mut kerberos, &mut FakeNetwork::default(), &[]).unwrap();
+        let mut network = FakeNetwork::unreachable(&[DC1, DC2]);
+
+        send(&mut kerberos, &mut network, &[DC1, DC2, DC3]).unwrap();
+
+        assert_eq!(network.requests(), [DC1, DC2, DC3]);
+    }
+
+    // oracle: mutant the home route loses candidates from a fresh lookup after canonicalization.
+    #[test]
+    fn fresh_home_candidates_survive_canonicalization() {
+        const ALIAS: &str = "EXAMPLE";
+        let mut kerberos = fake_client().with_discovered_kdcs(ALIAS.to_owned(), vec![url(DC1)]);
+        kerberos.realm = Some(ALIAS.to_owned());
+        let mut as_network = FakeNetwork::unreachable(&[DC1]);
+        send_in_realm(&mut kerberos, &mut as_network, ALIAS, &[DC2, DC3]).unwrap();
+        assert_eq!(as_network.requests(), [DC1, DC2]);
+        kerberos.finish_home_as_exchange(REALM, REALM);
+        let mut tgs_network = FakeNetwork::unreachable(&[DC2]);
+
+        send(&mut kerberos, &mut tgs_network, &[]).unwrap();
+
+        assert_eq!(tgs_network.requests(), [DC2, DC3]);
+    }
+
+    // oracle: mutant a pinned KDC is reused ahead of the candidate list
+    #[test]
+    fn pinned_kdc_is_reused_for_the_next_message() {
+        let mut kerberos = fake_client();
+        kerberos.kdc_cache.insert(REALM.to_owned(), url(DC2));
+        let mut network = FakeNetwork::default();
+
+        let response = send(&mut kerberos, &mut network, &[DC1, DC2]).unwrap();
+
+        assert_eq!(response, DC2.as_bytes());
+        assert_eq!(network.requests(), [DC2]);
+        assert_eq!(pinned(&kerberos), Some(DC2));
+    }
+
+    // oracle: mutant a failed pinned KDC is dropped, not retried, and the next answering candidate is pinned
+    #[test]
+    fn failed_pinned_kdc_is_replaced_without_being_retried() {
+        let mut kerberos = fake_client();
+        kerberos.kdc_cache.insert(REALM.to_owned(), url(DC2));
+        let mut network = FakeNetwork::unreachable(&[DC2]);
+
+        let response = send(&mut kerberos, &mut network, &[DC1, DC2]).unwrap();
+
+        assert_eq!(response, DC1.as_bytes());
+        assert_eq!(network.requests(), [DC2, DC1]);
+        assert_eq!(pinned(&kerberos), Some(DC1));
+    }
+
+    // oracle: mutant the last candidate's error is reported and nothing stays pinned
+    #[test]
+    fn all_candidates_unreachable_reports_the_last_error_and_unpins() {
+        let mut kerberos = fake_client();
+        kerberos.kdc_cache.insert(REALM.to_owned(), url(DC1));
+        let mut network = FakeNetwork::unreachable(&[DC1, DC2]);
+
+        let error = send(&mut kerberos, &mut network, &[DC1, DC2]).unwrap_err();
+
+        assert_eq!(error.description, format!("{DC2} is unreachable"));
+        assert_eq!(network.requests(), [DC1, DC2]);
+        assert_eq!(pinned(&kerberos), None);
+    }
+
+    // oracle: mutant no candidate means no authenticating authority, without touching the network
+    #[test]
+    fn no_candidate_is_no_authenticating_authority() {
+        let mut kerberos = fake_client();
+        let mut network = FakeNetwork::default();
+
+        let error = send(&mut kerberos, &mut network, &[]).unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::NoAuthenticatingAuthority);
+        assert!(network.requests().is_empty());
     }
 }

@@ -41,26 +41,37 @@ pub(crate) fn detect_kdc_hosts_from_system(domain: &str) -> Vec<String> {
     for krb5_conf_path in krb5_conf_paths {
         if krb5_conf_path.exists()
             && let Some(krb5_conf) = Krb5Conf::new_from_file(krb5_conf_path)
-            && let Some(kdc) = krb5_conf.get_value(vec!["realms", domain, "kdc"])
         {
-            let kdc_url = format!("tcp://{}", kdc.as_str());
-            return vec![kdc_url];
+            let kdcs = krb5_conf.get_all_values(vec!["realms", domain, "kdc"]);
+            if !kdcs.is_empty() {
+                return krb5_kdc_values_to_hosts(&kdcs);
+            }
         }
     }
 
     Vec::new()
 }
 
+/// Maps krb5.conf `kdc = ` values to an ordered list of `tcp://` host URLs.
+///
+/// Per [krb5.conf] § "\[realms\]", each `kdc = ` line names exactly one host (optionally `host:port`);
+/// multiple KDCs for a realm are expressed as multiple `kdc = ` lines, which [`get_all_values`] returns in order.
+///
+/// [krb5.conf]: https://web.mit.edu/kerberos/krb5-current/doc/admin/conf_files/krb5_conf.html
+/// [`get_all_values`]: crate::krb::Krb5Conf::get_all_values
+#[cfg(not(target_os = "windows"))]
+fn krb5_kdc_values_to_hosts(kdcs: &[&str]) -> Vec<String> {
+    kdcs.iter().map(|host| format!("tcp://{host}")).collect()
+}
+
+fn kdc_url_override(domain: &str) -> Option<String> {
+    env::var(format!("SSPI_KDC_URL_{domain}"))
+        .or_else(|_| env::var("SSPI_KDC_URL"))
+        .ok()
+}
+
 #[instrument(ret, level = "debug")]
-pub(crate) fn detect_kdc_hosts(domain: &str) -> Vec<String> {
-    if let Ok(kdc_url) = env::var(format!("SSPI_KDC_URL_{domain}")) {
-        return vec![kdc_url];
-    }
-
-    if let Ok(kdc_url) = env::var("SSPI_KDC_URL") {
-        return vec![kdc_url];
-    }
-
+fn discover_kdc_hosts(domain: &str) -> Vec<String> {
     let kdc_hosts = detect_kdc_hosts_from_system(domain);
 
     if !kdc_hosts.is_empty() {
@@ -71,32 +82,90 @@ pub(crate) fn detect_kdc_hosts(domain: &str) -> Vec<String> {
 }
 
 pub fn detect_kdc_host(domain: &str) -> Option<String> {
-    let kdc_hosts = detect_kdc_hosts(domain);
-    if !kdc_hosts.is_empty() {
-        Some(kdc_hosts.first().unwrap().to_string())
-    } else {
-        None
-    }
+    kdc_url_override(domain).or_else(|| discover_kdc_hosts(domain).into_iter().next())
 }
 
 pub fn detect_kdc_url(domain: &str) -> Option<Url> {
-    let kdc_host = detect_kdc_host(domain)?;
-    Url::from_str(&kdc_host).ok()
+    detect_kdc_urls(domain).into_iter().next()
+}
+
+/// Resolves the ordered list of candidate KDC URLs for `domain`.
+///
+/// Same resolution order as [`detect_kdc_host`] (`SSPI_KDC_URL_<DOMAIN>`, then the system store, then DNS SRV), but
+/// returns every candidate rather than just the first, so callers can fail over to the next KDC when one is unreachable.
+pub fn detect_kdc_urls(domain: &str) -> Vec<Url> {
+    match detect_kdc_candidates(domain) {
+        KdcCandidates::Explicit(url) => vec![url],
+        KdcCandidates::Discovered(urls) => urls,
+    }
+}
+
+pub(crate) enum KdcCandidates {
+    Explicit(Url),
+    Discovered(Vec<Url>),
+}
+
+pub(crate) fn detect_kdc_candidates(domain: &str) -> KdcCandidates {
+    if let Some(url) = kdc_url_override(domain) {
+        return match Url::from_str(&url) {
+            Ok(url) => KdcCandidates::Explicit(url),
+            Err(_) => KdcCandidates::Discovered(Vec::new()),
+        };
+    }
+
+    KdcCandidates::Discovered(
+        discover_kdc_hosts(domain)
+            .into_iter()
+            .filter_map(|host| Url::from_str(&host).ok())
+            .collect(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::detect_kdc_hosts;
+    use super::detect_kdc_host;
     #[test]
     fn test_detect_kdc() {
         if let Ok(domain) = std::env::var("TEST_KERBEROS_REALM") {
             println!("Finding KDC for {} domain", domain);
-            let kdc_hosts = detect_kdc_hosts(&domain);
-            if let Some(kdc_host) = kdc_hosts.first() {
+            if let Some(kdc_host) = detect_kdc_host(&domain) {
                 println!("KDC server: {kdc_host}");
             } else {
                 println!("No KDC server found!");
             }
         }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn krb5_kdc_values_expand_to_one_host_each() {
+        use super::krb5_kdc_values_to_hosts;
+
+        // Single host.
+        assert_eq!(
+            krb5_kdc_values_to_hosts(&["dc1.example.com"]),
+            ["tcp://dc1.example.com"]
+        );
+
+        // Multiple `kdc = ` lines preserve order.
+        assert_eq!(
+            krb5_kdc_values_to_hosts(&["dc1.example.com", "dc2.example.com"]),
+            ["tcp://dc1.example.com", "tcp://dc2.example.com"]
+        );
+
+        // One host per line (MIT spec): a whitespace-separated line is not split.
+        assert_eq!(
+            krb5_kdc_values_to_hosts(&["dc1.example.com dc2.example.com"]),
+            ["tcp://dc1.example.com dc2.example.com"]
+        );
+
+        // An explicit port is preserved.
+        assert_eq!(
+            krb5_kdc_values_to_hosts(&["dc1.example.com:8888"]),
+            ["tcp://dc1.example.com:8888"]
+        );
+
+        // Nothing in, nothing out.
+        assert!(krb5_kdc_values_to_hosts(&[]).is_empty());
     }
 }

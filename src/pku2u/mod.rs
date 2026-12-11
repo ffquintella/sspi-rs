@@ -11,6 +11,11 @@ use std::io::Write;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
+pub(crate) use cert_utils::validation::extract_signing_certificate;
+#[cfg(feature = "scard")]
+pub(crate) use cert_utils::validation::is_valid_at;
+#[cfg(feature = "scard")]
+pub(crate) use cert_utils::validation::signing_certificate_der;
 pub use cert_utils::validation::validate_server_p2p_certificate;
 pub use config::{Pku2uConfig, Pku2uCredential, Pku2uPrivateKey};
 pub use extractors::{extract_pa_pk_as_rep, extract_server_nonce, extract_session_key_from_as_rep};
@@ -45,22 +50,25 @@ use crate::kerberos::client::extractors::{
 };
 use crate::kerberos::client::generators::{
     ChecksumOptions, ChecksumValues, EncKey, GenerateAsReqOptions, GenerateAuthenticatorOptions, generate_ap_req,
-    generate_as_req, generate_as_req_kdc_body,
+    generate_as_req, generate_as_req_kdc_body, generate_nonce,
 };
 use crate::kerberos::{DEFAULT_ENCRYPTION_TYPE, EncryptionParams, RRC};
 use crate::pk_init::{
-    DhParameters, GenerateAsPaDataOptions, extract_server_dh_public_key, generate_pa_datas_for_as_req,
+    DhParameters, GenerateAsPaDataOptions, KeyAgreement, extract_server_dh_public_key, generate_pa_datas_for_as_req,
 };
-use crate::pku2u::cert_utils::validation::{extract_signing_certificate, validate_peer_p2p_certificate};
+use crate::pku2u::cert_utils::validation::validate_peer_p2p_certificate;
 use crate::pku2u::extractors::{extract_krb_rep, extract_krb_result, extract_session_key_and_nonce_from_as_rep};
+use secrecy::{ExposeSecret, SecretSlice};
+
 use crate::pku2u::generators::generate_as_req_username_from_certificate;
+use crate::security_buffer::BufferSummaryExt as _;
 use crate::utils::{generate_random_symmetric_key, get_encryption_key, save_decrypted_data};
 use crate::{
     AcceptSecurityContextResult, AcquireCredentialsHandleResult, AuthIdentity, AuthIdentityBuffers, BufferType,
     CertContext, CertEncodingType, CertTrustErrorStatus, CertTrustInfoStatus, CertTrustStatus, ClientResponseFlags,
     ContextNames, ContextSizes, CredentialUse, DecryptionFlags, EncryptionFlags, Error, ErrorKind,
-    InitializeSecurityContextResult, PackageCapabilities, PackageInfo, Result, Secret, SecurityBuffer,
-    SecurityBufferRef, SecurityPackageType, SecurityStatus, Sspi, SspiEx, SspiImpl,
+    InitializeSecurityContextResult, PackageCapabilities, PackageInfo, Result, SecurityBuffer, SecurityBufferRef,
+    SecurityPackageType, SecurityStatus, Sspi, SspiEx, SspiImpl,
 };
 
 pub const PKG_NAME: &str = "pku2u";
@@ -148,7 +156,7 @@ pub struct Pku2u {
     // the AS-REP. Generated fresh when the acceptor builds the AS-REP and kept only so the acceptor
     // can later decrypt that same Ticket out of the initiator's AP-REQ. Never set for the client role
     // and never shared with the initiator (the Ticket is opaque to it).
-    ticket_encryption_key: Option<Secret<Vec<u8>>>,
+    ticket_encryption_key: Option<SecretSlice<u8>>,
 }
 
 impl Pku2u {
@@ -313,9 +321,10 @@ impl Pku2u {
         crate::kerberos::utils::generate_mic_token(self.is_client(), sequence_number, data.to_vec(), key, &aes_size)
     }
 
-    fn verify_mic(&self, sequence_number: u64, token: &[u8], data: &[u8]) -> Result<()> {
+    fn verify_mic(&self, sequence_number: u64, token: &[u8], data: &[u8], enforce_sequence_number: bool) -> Result<()> {
         crate::kerberos::utils::validate_mic_token(
             self.is_client(),
+            enforce_sequence_number,
             sequence_number,
             token,
             &self.encryption_params,
@@ -599,8 +608,8 @@ fn decrypt_sealed_wrap(
                 data.extend_from_slice(buffer.data());
             } else {
                 let end = plaintext_offset + buffer.buf_len();
-                if end <= plaintext.len() {
-                    data.extend_from_slice(&plaintext[plaintext_offset..end]);
+                if let Some(plaintext) = plaintext.get(plaintext_offset..end) {
+                    data.extend_from_slice(plaintext);
                     plaintext_offset = end;
                 }
             }
@@ -671,8 +680,8 @@ fn decrypt_integrity_only_wrap(
                 data.extend_from_slice(buffer.data());
             } else {
                 let end = plaintext_offset + buffer.buf_len();
-                if end <= plaintext.len() {
-                    data.extend_from_slice(&plaintext[plaintext_offset..end]);
+                if let Some(plaintext) = plaintext.get(plaintext_offset..end) {
+                    data.extend_from_slice(plaintext);
                     plaintext_offset = end;
                 }
             }
@@ -714,7 +723,7 @@ impl Sspi for Pku2u {
         Ok(SecurityStatus::Ok)
     }
 
-    #[instrument(level = "debug", ret, fields(state = ?self.state), skip(self, flags))]
+    #[instrument(level = "debug", ret, fields(state = ?self.state, buffers = ?message.summary()), skip_all)]
     fn encrypt_message(
         &mut self,
         flags: EncryptionFlags,
@@ -753,7 +762,7 @@ impl Sspi for Pku2u {
                 });
             to_sign.extend_from_slice(&wrap_token.header());
 
-            let checksum = checksum_sha_aes(key.as_ref(), key_usage, &to_sign, &aes_size)?;
+            let checksum = checksum_sha_aes(key.expose_secret(), key_usage, &to_sign, &aes_size)?;
             let checksum_len = u16::try_from(checksum.len())?;
             let mut payload = plaintext;
             payload.extend_from_slice(&checksum);
@@ -777,7 +786,7 @@ impl Sspi for Pku2u {
                 mut encrypted,
                 confounder,
                 ki: _,
-            } = cipher.encrypt_no_checksum(key.as_ref(), key_usage, &payload)?;
+            } = cipher.encrypt_no_checksum(key.expose_secret(), key_usage, &payload)?;
 
             let mut to_sign =
                 SecurityBufferRef::buffers_of_type(message, BufferType::Data).fold(confounder, |mut data, buffer| {
@@ -787,7 +796,7 @@ impl Sspi for Pku2u {
             to_sign.resize(to_sign.len() + usize::from(wrap_token.ec), 0);
             to_sign.extend_from_slice(&wrap_token.header());
 
-            encrypted.extend_from_slice(&cipher.encryption_checksum(key.as_ref(), key_usage, &to_sign)?);
+            encrypted.extend_from_slice(&cipher.encryption_checksum(key.expose_secret(), key_usage, &to_sign)?);
             encrypted.rotate_right(usize::from(RRC + wrap_token.ec));
             wrap_token.rrc = RRC;
             wrap_token.set_checksum(encrypted);
@@ -812,7 +821,7 @@ impl Sspi for Pku2u {
         Ok(SecurityStatus::Ok)
     }
 
-    #[instrument(level = "debug", ret, fields(state = ?self.state), skip(self))]
+    #[instrument(level = "debug", ret, fields(state = ?self.state, buffers = ?message.summary()), skip_all)]
     fn decrypt_message(&mut self, message: &mut [SecurityBufferRef<'_>]) -> Result<DecryptionFlags> {
         self.ensure_message_protection_ready()?;
         trace!(encryption_params = ?self.encryption_params);
@@ -847,9 +856,9 @@ impl Sspi for Pku2u {
                     "PKU2U integrity-only Wrap tokens require an AES session key",
                 )
             })?;
-            decrypt_integrity_only_wrap(&wrap_token, key.as_ref(), &aes_size, key_usage, message)?
+            decrypt_integrity_only_wrap(&wrap_token, key.expose_secret(), &aes_size, key_usage, message)?
         } else {
-            decrypt_sealed_wrap(&wrap_token, key.as_ref(), key_usage, message, cipher.as_ref())?
+            decrypt_sealed_wrap(&wrap_token, key.expose_secret(), key_usage, message, cipher.as_ref())?
         };
         self.remote_gss_seq_number = self.remote_gss_seq_number.wrapping_add(1);
 
@@ -972,7 +981,7 @@ impl Sspi for Pku2u {
             acc.extend_from_slice(buffer.data());
             acc
         });
-        self.verify_mic(sequence_number.into(), &token, &data)?;
+        self.verify_mic(sequence_number.into(), &token, &data, true)?;
 
         Ok(0)
     }
@@ -1146,15 +1155,14 @@ impl Pku2u {
 
                 let next_seq_number = self.next_seq_number();
                 let mut rng = StdRng::try_from_rng(&mut SysRng)?;
-                let request_nonce = rng.next_u32();
-                let request_nonce_bytes = request_nonce.to_be_bytes();
+                let request_nonce = generate_nonce(&mut rng);
                 self.request_nonce = Some(request_nonce);
                 let kdc_req_body = generate_as_req_kdc_body(&GenerateAsReqOptions {
                     realm: WELLKNOWN_REALM,
                     username: &generate_as_req_username_from_certificate(&self.config.p2p_certificate)?,
                     cname_type: 0x80,
                     snames: &snames,
-                    nonce: &request_nonce_bytes,
+                    nonce: request_nonce,
                     hostname: &self.config.client_hostname,
                     context_requirements: builder.context_requirements,
                 })?;
@@ -1162,7 +1170,7 @@ impl Pku2u {
                 let pa_datas = generate_pa_datas_for_as_req(&mut GenerateAsPaDataOptions {
                     p2p_cert: self.config.p2p_certificate.clone(),
                     kdc_req_body: &kdc_req_body,
-                    dh_parameters: self.dh_parameters.clone(),
+                    key_agreement: KeyAgreement::Dh(self.dh_parameters.clone()),
                     sign_data: Box::new(move |data_to_sign| {
                         private_key.sign(data_to_sign).map_err(|err| {
                             Error::new(
@@ -1172,7 +1180,7 @@ impl Pku2u {
                         })
                     }),
                     with_pre_auth: true,
-                    authenticator_nonce: request_nonce_bytes,
+                    authenticator_nonce: request_nonce,
                 })?;
                 let as_req = generate_as_req(pa_datas, kdc_req_body);
 
@@ -1227,9 +1235,7 @@ impl Pku2u {
 
                 self.gss_api_messages.extend_from_slice(&acceptor_exchange.exchange);
 
-                let (as_rep, _): (picky_krb::data_types::KrbResult<AsRep>, _) =
-                    extract_krb_result(&acceptor_exchange.exchange)?;
-                let as_rep = as_rep.map_err(Error::from)?;
+                let as_rep: AsRep = extract_krb_result(&acceptor_exchange.exchange)??;
 
                 let dh_rep_info = match extract_pa_pk_as_rep(&as_rep)? {
                     PaPkAsRep::DhInfo(dh) => dh.0,
@@ -1261,7 +1267,7 @@ impl Pku2u {
                 self.peer_certificate_trusted = self.config.trusted_server_certificates.contains(&server_certificate);
                 self.peer_certificate = Some(server_certificate);
 
-                let public_key = extract_server_dh_public_key(&signed_data)?;
+                let public_key = extract_server_dh_public_key(&signed_data, None)?;
                 self.dh_parameters.other_public_key = Some(public_key);
 
                 self.encryption_params.encryption_type =
@@ -1269,7 +1275,7 @@ impl Pku2u {
 
                 let session_key = generate_key(
                     check_if_empty!(self.dh_parameters.other_public_key.as_ref(), "dh public key is not set"),
-                    &self.dh_parameters.private_key,
+                    self.dh_parameters.private_key.expose_secret(),
                     &self.dh_parameters.modulus,
                     Some(DhNonce {
                         client_nonce: check_if_empty!(
@@ -1324,7 +1330,7 @@ impl Pku2u {
                     seq_num: Some(exchange_seq_number),
                     sub_key: Some(EncKey {
                         key_type: enc_type.clone(),
-                        key_value: authenticator_sub_key.clone(),
+                        key_value: authenticator_sub_key.clone().into(),
                     }),
                     checksum: Some(ChecksumOptions {
                         checksum_type: AUTHENTICATOR_CHECKSUM_TYPE.to_vec(),
@@ -1418,7 +1424,7 @@ impl Pku2u {
                 check_sequence_number!(acceptor_verify.header.sequence_num, self.next_seq_number());
                 check_auth_scheme!(acceptor_verify.auth_scheme, self.auth_scheme);
 
-                let (ap_rep, _): (ApRep, _) = extract_krb_rep(&acceptor_exchange.exchange)?;
+                let ap_rep: ApRep = extract_krb_rep(&acceptor_exchange.exchange)?;
 
                 let ap_rep_enc_part = decrypt_ap_rep(
                     &ap_rep,
@@ -1457,7 +1463,7 @@ impl Pku2u {
                         self.encryption_params.sub_session_key.as_ref(),
                         "sub-session key is not set"
                     )
-                    .as_ref(),
+                    .expose_secret(),
                     ACCEPTOR_SIGN,
                     &self.negoex_messages,
                 )?;
@@ -1499,7 +1505,7 @@ impl SspiEx for Pku2u {
     }
 
     fn verify_mic_token(&mut self, token: &[u8], data: &[u8], _: crate::private::Sealed) -> Result<()> {
-        self.verify_mic(self.remote_gss_seq_number.into(), token, data)?;
+        self.verify_mic(self.remote_gss_seq_number.into(), token, data, true)?;
         self.remote_gss_seq_number = self.remote_gss_seq_number.wrapping_add(1);
         Ok(())
     }
@@ -1562,6 +1568,7 @@ mod tests {
     use picky_krb::negoex::{NegoexMessage, RANDOM_ARRAY_SIZE};
     use rand::rngs::{StdRng, SysRng};
     use rand_core::{Rng as _, SeedableRng as _};
+    use secrecy::ExposeSecret;
     use uuid::Uuid;
 
     use super::generators::{
@@ -1735,8 +1742,7 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
         );
     }
 
-    #[test]
-    fn stream_buffer_decryption() {
+    fn minimal_pku2u_pair() -> (Pku2u, Pku2u) {
         let session_key = vec![
             137, 60, 120, 245, 164, 179, 76, 200, 242, 96, 57, 174, 111, 209, 90, 76, 58, 117, 55, 138, 81, 75, 110,
             235, 80, 228, 14, 238, 76, 128, 139, 81,
@@ -1747,13 +1753,12 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
         ];
 
         let mut rng = StdRng::try_from_rng(&mut SysRng).unwrap();
-
         let (p2p_certificate, private_key) = test_p2p_identity();
 
         let mut negoex_random = [0; RANDOM_ARRAY_SIZE];
         rng.fill_bytes(&mut negoex_random);
 
-        let mut pku2u_server = Pku2u {
+        let server = Pku2u {
             mode: Pku2uMode::Server,
             config: Pku2uConfig {
                 p2p_certificate: p2p_certificate.clone(),
@@ -1794,14 +1799,14 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
         let mut negoex_random = [0; RANDOM_ARRAY_SIZE];
         rng.try_fill_bytes(&mut negoex_random).unwrap();
 
-        let mut pku2u_client = Pku2u {
+        let client = Pku2u {
             mode: Pku2uMode::Client,
             config: Pku2uConfig {
                 p2p_certificate: p2p_certificate.clone(),
                 private_key: private_key.into(),
                 client_hostname: "hostname".into(),
                 additional_credentials: Vec::new(),
-                trusted_client_certificates: vec![p2p_certificate.clone()],
+                trusted_client_certificates: vec![p2p_certificate],
                 trusted_server_certificates: Vec::new(),
             },
             state: Pku2uState::Final,
@@ -1831,6 +1836,51 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
             negoex_random,
             ticket_encryption_key: None,
         };
+
+        (client, server)
+    }
+
+    #[test]
+    fn verify_signature_rejects_invalid_sequence_number() {
+        let (mut client, mut server) = minimal_pku2u_pair();
+
+        let mut signature = vec![0; 64];
+        let mut signed_data = b"signed Pku2u message".to_vec();
+        let mut message = [
+            SecurityBufferRef::token_buf(&mut signature),
+            SecurityBufferRef::data_buf(&mut signed_data),
+        ];
+
+        server.make_signature(0, &mut message, 42).unwrap();
+
+        assert_eq!(
+            client.verify_signature(&mut message, 7).unwrap_err().error_type,
+            ErrorKind::InvalidToken
+        );
+    }
+
+    #[test]
+    fn verify_mic_token_rejects_invalid_sequence_number() {
+        let (mut client, mut server) = minimal_pku2u_pair();
+        server.gss_seq_number = 7;
+
+        let mic = server
+            .generate_mic_token(b"SPNEGO mech list", crate::private::Sealed)
+            .unwrap();
+
+        assert_eq!(
+            client
+                .verify_mic_token(&mic, b"SPNEGO mech list", crate::private::Sealed)
+                .unwrap_err()
+                .error_type,
+            ErrorKind::InvalidToken
+        );
+        assert_eq!(client.remote_gss_seq_number, 0);
+    }
+
+    #[test]
+    fn stream_buffer_decryption() {
+        let (mut pku2u_client, mut pku2u_server) = minimal_pku2u_pair();
 
         assert_eq!(PKG_NAME, "pku2u");
         assert_eq!(PACKAGE_INFO.rpc_id, 31);
@@ -2169,12 +2219,22 @@ xFnLp2UBrhxA9GYrpJ5i0onRmexQnTVSl5DDq07s+3dbr9YAKjrg9IDZYqLbdwP1
 
         // Both sides now agree on the same session key and sub-session key.
         assert_eq!(
-            client.encryption_params.session_key.as_ref().unwrap().as_ref(),
-            server.encryption_params.session_key.as_ref().unwrap().as_ref()
+            client.encryption_params.session_key.as_ref().unwrap().expose_secret(),
+            server.encryption_params.session_key.as_ref().unwrap().expose_secret()
         );
         assert_eq!(
-            client.encryption_params.sub_session_key.as_ref().unwrap().as_ref(),
-            server.encryption_params.sub_session_key.as_ref().unwrap().as_ref()
+            client
+                .encryption_params
+                .sub_session_key
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            server
+                .encryption_params
+                .sub_session_key
+                .as_ref()
+                .unwrap()
+                .expose_secret()
         );
 
         // Sealed Wrap, initiator -> acceptor.

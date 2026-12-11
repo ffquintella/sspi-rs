@@ -64,7 +64,12 @@ pub mod network_client;
 pub mod ntlm;
 mod pk_init;
 pub mod pku2u;
+pub mod rcg;
 pub mod utf16string;
+
+/// Compatibility re-export; prefer [`rcg`].
+#[doc(no_inline)]
+pub use crate::rcg as remote_guard;
 
 mod auth_identity;
 mod ber;
@@ -72,8 +77,10 @@ mod crypto;
 mod dns;
 mod kdc;
 mod krb;
+#[cfg(any(test, feature = "__test-data"))]
+#[doc(hidden)]
+pub mod log_capture;
 mod rustls;
-mod secret;
 mod security_buffer;
 mod smartcard;
 mod utils;
@@ -97,12 +104,15 @@ use picky_krb::gss_api::GssApiMessageError;
 use picky_krb::messages::KrbError;
 #[cfg(feature = "__rustls-used")]
 pub use rustls::install_default_crypto_provider_if_necessary;
+use secrecy::SecretSlice;
 pub use security_buffer::SecurityBufferRef;
 pub use utf16string::{
     NonEmpty, U16CStr, U16CString, U16CStringExt, Utf16Str, Utf16String, Utf16StringExt, ZeroizedUtf16String,
 };
 use utils::map_keb_error_code_to_sspi_error;
 pub use utils::modpow;
+#[cfg(feature = "scard")]
+pub use winscard::SecretPrivateKey;
 
 pub use self::auth_identity::{
     AuthIdentity, AuthIdentityBuffers, Credentials, CredentialsBuffers, DownLevelLogonNameParts, KeytabIdentity,
@@ -116,8 +126,8 @@ pub use self::builders::{
 use self::builders::{
     ChangePassword, FilledAcceptSecurityContext, FilledAcquireCredentialsHandle, FilledInitializeSecurityContext,
 };
-pub use self::kdc::{detect_kdc_host, detect_kdc_url};
-pub use self::kerberos::config::{KerberosConfig, KerberosServerConfig};
+pub use self::kdc::{detect_kdc_host, detect_kdc_url, detect_kdc_urls};
+pub use self::kerberos::config::{KdcResolution, KerberosConfig, KerberosServerConfig};
 pub use self::kerberos::{KERBEROS_VERSION, Kerberos, KerberosState};
 #[cfg(feature = "__test-data")]
 pub use self::negotiate::client::FALLBACK_ERROR_KINDS;
@@ -125,7 +135,6 @@ pub use self::negotiate::{Negotiate, NegotiateConfig, NegotiatedProtocol};
 pub use self::ntlm::Ntlm;
 pub use self::ntlm::hash::{NTLM_HASH_PREFIX, NtlmHash, NtlmHashError};
 pub use self::pku2u::{Pku2u, Pku2uConfig, Pku2uCredential, Pku2uPrivateKey, Pku2uState};
-pub use self::secret::Secret;
 use crate::builders::{
     EmptyAcceptSecurityContext, EmptyAcquireCredentialsHandle, EmptyInitializeSecurityContext,
     InitializeSecurityContext,
@@ -2097,7 +2106,7 @@ pub struct ContextNames {
 /// * [SecPkgContext_SessionKey structure](https://learn.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-secpkgcontext_sessionkey)
 #[derive(Debug, Clone)]
 pub struct SessionKeys {
-    pub session_key: Secret<Vec<u8>>,
+    pub session_key: SecretSlice<u8>,
 }
 
 /// The kind of an SSPI related error. Enables to specify an error based on its type.
@@ -2365,6 +2374,7 @@ impl From<GssApiMessageError> for Error {
         match err {
             GssApiMessageError::IoError(err) => Self::from(err),
             GssApiMessageError::InvalidId(_, _) => Self::new(ErrorKind::InvalidToken, err.to_string()),
+            GssApiMessageError::InvalidMechanismOid(_, _) => Self::new(ErrorKind::InvalidToken, err.to_string()),
             GssApiMessageError::InvalidMicFiller(_) => Self::new(ErrorKind::InvalidToken, err.to_string()),
             GssApiMessageError::InvalidWrapFiller(_) => Self::new(ErrorKind::InvalidToken, err.to_string()),
             GssApiMessageError::Asn1Error(_) => Self::new(ErrorKind::InvalidToken, err.to_string()),

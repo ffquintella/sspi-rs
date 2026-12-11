@@ -11,16 +11,19 @@ use std::sync::LazyLock;
 
 pub use config::{NegotiateConfig, ProtocolConfig};
 use picky::oids;
-use picky_krb::gss_api::MechType;
+use picky_krb::gss_api::{MechType, MechTypeList};
 use widestring::Utf16String;
 
 use crate::builders::{EmptyAcceptSecurityContext, FilledAcceptSecurityContext, FilledInitializeSecurityContext};
 use crate::generator::{
     GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, YieldPointLocal,
 };
-use crate::kdc::detect_kdc_url;
+use crate::kdc::{KdcCandidates, detect_kdc_candidates};
+use crate::kerberos::ClientPrincipal;
 use crate::kerberos::client::principal::{get_client_principal_name, get_client_principal_realm};
+use crate::kerberos::config::KdcResolution;
 use crate::ntlm::NtlmConfig;
+use crate::security_buffer::BufferSummaryExt as _;
 #[allow(unused)]
 use crate::utils::is_azure_ad_domain;
 use crate::{
@@ -28,7 +31,7 @@ use crate::{
     ContextNames, ContextSizes, CredentialUse, Credentials, CredentialsBuffers, DecryptionFlags, Error, ErrorKind,
     InitializeSecurityContextResult, Kerberos, KerberosConfig, Ntlm, PACKAGE_ID_NONE, PackageCapabilities, PackageInfo,
     Pku2u, Result, SecurityBuffer, SecurityBufferRef, SecurityPackageType, SecurityStatus, Sspi, SspiEx, SspiImpl,
-    builders, kerberos, ntlm, pku2u,
+    builders, kerberos, ntlm, pku2u, rcg,
 };
 
 pub const PKG_NAME: &str = "Negotiate";
@@ -188,7 +191,7 @@ enum NegotiateState {
     Ok,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum NegotiateMode {
     Client,
     Server(Vec<AuthIdentity>),
@@ -197,7 +200,7 @@ enum NegotiateMode {
 impl NegotiateMode {
     /// Returns true if the mode is [NegotiateMode::Client].
     fn is_client(&self) -> bool {
-        self == &NegotiateMode::Client
+        matches!(self, NegotiateMode::Client)
     }
 }
 
@@ -208,6 +211,8 @@ pub struct Negotiate {
     package_list: PackageListConfig,
     auth_identity: Option<CredentialsBuffers>,
     client_computer_name: String,
+    /// Policy of the Kerberos instances that Negotiate creates. See [`NegotiateConfig::enforce_kdc_ca_cert`].
+    enforce_kdc_ca_cert: bool,
     mode: NegotiateMode,
     /// Encoded [MechTypeList]. Used for `mechListMIC` token verification.
     mech_types: Vec<u8>,
@@ -218,6 +223,10 @@ pub struct Negotiate {
     /// > if the accepted mechanism is the most preferred mechanism of both the initiator and the acceptor,
     /// > then the MIC token exchange is OPTIONAL.
     mic_needed: bool,
+    /// The caller authorizes the clients that Kerberos authenticates, so there is no identity to look for.
+    authorizes_externally: bool,
+    /// Remote Credential Guard: Kerberos is the only allowed mechanism and the `mechListMIC` is mandatory.
+    remote_guard: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -275,6 +284,20 @@ impl Negotiate {
         Self::new(config, NegotiateMode::Server(auth_data))
     }
 
+    /// Creates a server that does not authorize the clients it authenticates with Kerberos.
+    ///
+    /// A server created with [`Negotiate::new_server`] and no identities rejects every client at the `mechListMIC`
+    /// exchange, since it looks for the client among the identities.
+    /// This server accepts any principal that presents a valid ticket for the service, including principals of
+    /// other realms, so the caller must authorize [`Negotiate::client_principal`] itself.
+    /// It is meant for an acceptor that holds only a keytab.
+    pub fn new_server_authorizing_externally(config: NegotiateConfig) -> Result<Self> {
+        let mut negotiate = Self::new(config, NegotiateMode::Server(Vec::new()))?;
+        negotiate.authorizes_externally = true;
+
+        Ok(negotiate)
+    }
+
     fn new(config: NegotiateConfig, mode: NegotiateMode) -> Result<Self> {
         let mut protocol = if mode.is_client() {
             config.protocol_config.new_instance()?
@@ -283,9 +306,13 @@ impl Negotiate {
         };
 
         let package_list = PackageListConfig::parse(&config.package_list);
-        if let Some(filtered_protocol) =
-            Self::filter_protocol(&protocol, package_list, &config.client_computer_name, mode.is_client())?
-        {
+        if let Some(filtered_protocol) = Self::filter_protocol(
+            &protocol,
+            package_list,
+            &config.client_computer_name,
+            config.enforce_kdc_ca_cert,
+            mode.is_client(),
+        )? {
             protocol = filtered_protocol;
         }
 
@@ -295,11 +322,103 @@ impl Negotiate {
             package_list,
             auth_identity: None,
             client_computer_name: config.client_computer_name,
+            enforce_kdc_ca_cert: config.enforce_kdc_ca_cert,
             mode,
             mech_types: Default::default(),
             mic_verified: false,
             mic_needed: true,
+            remote_guard: false,
+            authorizes_externally: false,
         })
+    }
+
+    /// Restricts this client context to Kerberos for Remote Credential Guard.
+    ///
+    /// NTLM and PKU2U are disabled, falling back to NTLM is impossible, and the peer's `mechListMIC` must be
+    /// present and valid. Must be called before the first `initialize_security_context` call.
+    pub(crate) fn enable_remote_guard(&mut self) -> Result<()> {
+        if !self.mode.is_client() {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFunction,
+                "remote credential guard is only supported for Negotiate clients",
+            ));
+        }
+        if self.state != NegotiateState::Initial {
+            return Err(Error::new(
+                ErrorKind::OutOfSequence,
+                "remote credential guard must be enabled before authentication starts",
+            ));
+        }
+        if !self.package_list.kerberos {
+            return Err(Error::new(
+                ErrorKind::InvalidParameter,
+                "remote credential guard requires Kerberos, but it is disabled in package_list",
+            ));
+        }
+
+        if !self.protocol.is_kerberos() {
+            self.protocol = NegotiatedProtocol::Kerberos(Kerberos::new_client_from_config(
+                KerberosConfig::new(KdcResolution::KdcUrl(None), self.client_computer_name.clone())
+                    .with_enforce_kdc_ca_cert(self.enforce_kdc_ca_cert),
+            )?);
+        }
+        let NegotiatedProtocol::Kerberos(kerberos) = &mut self.protocol else {
+            return Err(Error::new(
+                ErrorKind::InternalError,
+                "Kerberos protocol is not selected",
+            ));
+        };
+        kerberos.enable_remote_guard()?;
+
+        self.package_list.ntlm = false;
+        self.package_list.pku2u = false;
+        self.remote_guard = true;
+
+        Ok(())
+    }
+
+    pub(crate) fn is_remote_guard(&self) -> bool {
+        self.remote_guard
+    }
+
+    fn remote_guard_kerberos(&mut self) -> Result<&mut Kerberos> {
+        if !self.remote_guard {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFunction,
+                "remote credential guard is not enabled for this context",
+            ));
+        }
+        if self.state != NegotiateState::Ok {
+            return Err(Error::new(
+                ErrorKind::OutOfSequence,
+                "Negotiate context is not established",
+            ));
+        }
+
+        match &mut self.protocol {
+            NegotiatedProtocol::Kerberos(kerberos) => Ok(kerberos),
+            _ => Err(Error::new(
+                ErrorKind::InternalError,
+                "remote credential guard context is not using Kerberos",
+            )),
+        }
+    }
+
+    /// Builds the encoded `TSCredentials` with `TSRemoteGuardCreds` for the authenticated context.
+    pub(crate) async fn build_remote_guard_credentials(
+        &mut self,
+        yield_point: &mut YieldPointLocal,
+        target_name: &str,
+        ntlm: Option<&rcg::NtlmRedirectionPolicy>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.remote_guard_kerberos()?
+            .build_remote_guard_credentials(yield_point, target_name, ntlm)
+            .await
+    }
+
+    /// Takes the authenticated Remote Credential Guard context out of this Negotiate context.
+    pub(crate) fn take_remote_guard_session(&mut self) -> Result<rcg::RemoteGuardSession> {
+        self.remote_guard_kerberos()?.take_remote_guard_session()
     }
 
     #[cfg(feature = "__test-data")]
@@ -339,6 +458,11 @@ impl Negotiate {
             .collect();
 
         if candidates.is_empty() {
+            if self.authorizes_externally && self.protocol.is_kerberos() {
+                // This skips the authorization of the client: the caller authorizes it, from `client_principal`.
+                return Ok(());
+            }
+
             return Err(Error::new(
                 ErrorKind::NoCredentials,
                 "user credentials are not found on the server side",
@@ -352,7 +476,21 @@ impl Negotiate {
     fn negotiate_protocol_by_mech_type(&mut self, mech_type: &MechType, username: Option<&Utf16String>) -> Result<()> {
         let enabled_packages = self.package_list;
 
-        if mech_type == &oids::ms_krb5() || mech_type == &oids::krb5() {
+        let offered_mech_types: MechTypeList = picky_asn1_der::from_bytes(&self.mech_types).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidToken,
+                "failed to decode the client advertised mechTypeList",
+            )
+        })?;
+
+        if !offered_mech_types.0.iter().any(|offered| offered.0 == mech_type.0) {
+            return Err(Error::new(
+                ErrorKind::InvalidToken,
+                "server selected a mechanism that was not offered by the client",
+            ));
+        }
+
+        if mech_type == &oids::ms_krb5() || mech_type == &oids::krb5() || mech_type == &oids::iakerb5() {
             if !enabled_packages.kerberos {
                 return Err(Error::new(
                     ErrorKind::InvalidToken,
@@ -363,11 +501,25 @@ impl Negotiate {
             // We disable NTLM completely when the target server has selected Kerberos.
             self.package_list.ntlm = false;
 
+            if self.remote_guard && !self.protocol.is_kerberos() {
+                return Err(Error::new(
+                    ErrorKind::InternalError,
+                    "remote credential guard context is not using Kerberos",
+                ));
+            }
+
             if self.protocol_name() != kerberos::PKG_NAME {
-                let kerberos = Kerberos::new_client_from_config(KerberosConfig {
-                    client_computer_name: self.client_computer_name.clone(),
-                    kdc_url: None,
-                })?;
+                let kerberos = Kerberos::new_client_from_config(
+                    KerberosConfig::new(
+                        if mech_type == &oids::iakerb5() {
+                            KdcResolution::IAKerb
+                        } else {
+                            KdcResolution::KdcUrl(None)
+                        },
+                        self.client_computer_name.clone(),
+                    )
+                    .with_enforce_kdc_ca_cert(self.enforce_kdc_ca_cert),
+                )?;
                 self.protocol = NegotiatedProtocol::Kerberos(kerberos);
 
                 // When the server changes the protocol from the most preferred for the client to
@@ -387,6 +539,13 @@ impl Negotiate {
         }
 
         if mech_type == &oids::ntlm_ssp() {
+            if self.remote_guard {
+                return Err(Error::new(
+                    ErrorKind::DowngradeDetected,
+                    "the server selected NTLM, but remote credential guard requires Kerberos",
+                ));
+            }
+
             if !enabled_packages.ntlm {
                 return Err(Error::new(
                     ErrorKind::InvalidToken,
@@ -452,15 +611,12 @@ impl Negotiate {
                 )?);
             }
 
-            if enabled_packages.kerberos
-                && let Some(host) = detect_kdc_url(&get_client_principal_realm(username, domain))
-            {
-                debug!("Negotiate: try Kerberos");
-
-                self.protocol = NegotiatedProtocol::Kerberos(Kerberos::new_client_from_config(KerberosConfig {
-                    kdc_url: Some(host),
-                    client_computer_name: self.client_computer_name.clone(),
-                })?);
+            if enabled_packages.kerberos {
+                let realm = get_client_principal_realm(username, domain);
+                let candidates = detect_kdc_candidates(&realm);
+                if !matches!(&candidates, KdcCandidates::Discovered(urls) if urls.is_empty()) {
+                    self.use_kerberos_candidates(realm, candidates)?;
+                }
             }
         }
 
@@ -468,6 +624,7 @@ impl Negotiate {
             &self.protocol,
             self.package_list,
             &self.client_computer_name,
+            self.enforce_kdc_ca_cert,
             self.mode.is_client(),
         )? {
             self.protocol = filtered_protocol;
@@ -476,10 +633,25 @@ impl Negotiate {
         Ok(())
     }
 
+    fn use_kerberos_candidates(&mut self, realm: String, candidates: KdcCandidates) -> Result<()> {
+        debug!("Negotiate: try Kerberos");
+
+        let (url, discovered) = match candidates {
+            KdcCandidates::Explicit(url) => (Some(url), Vec::new()),
+            KdcCandidates::Discovered(urls) => (None, urls),
+        };
+        let config = KerberosConfig::new(KdcResolution::KdcUrl(url), self.client_computer_name.clone())
+            .with_enforce_kdc_ca_cert(self.enforce_kdc_ca_cert);
+        let kerberos = Kerberos::new_client_from_config(config)?.with_discovered_kdcs(realm, discovered);
+        self.protocol = NegotiatedProtocol::Kerberos(kerberos);
+        Ok(())
+    }
+
     fn filter_protocol(
         negotiated_protocol: &NegotiatedProtocol,
         package_list: PackageListConfig,
         client_computer_name: &str,
+        enforce_kdc_ca_cert: bool,
         is_client: bool,
     ) -> Result<Option<NegotiatedProtocol>> {
         let mut filtered_protocol = None;
@@ -511,10 +683,8 @@ impl Negotiate {
             }
             NegotiatedProtocol::Ntlm(_) => {
                 if !is_ntlm {
-                    let config = KerberosConfig {
-                        client_computer_name: client_computer_name.to_owned(),
-                        kdc_url: None,
-                    };
+                    let config = KerberosConfig::new(KdcResolution::KdcUrl(None), client_computer_name.to_owned())
+                        .with_enforce_kdc_ca_cert(enforce_kdc_ca_cert);
 
                     if is_client {
                         let kerberos_client = Kerberos::new_client_from_config(config)?;
@@ -542,12 +712,32 @@ impl Negotiate {
         &self.protocol
     }
 
+    /// Returns the client principal authenticated by a Kerberos acceptor, as named by the ticket.
+    ///
+    /// `None` when the negotiated protocol is not Kerberos, and until the `mechListMIC` exchange is complete when
+    /// one is needed. Unlike [`Kerberos::client_principal`](crate::Kerberos::client_principal), it is not available
+    /// for a client that SPNEGO rejected after the Kerberos context was established.
+    ///
+    /// This does not authorize the client: the identities of the acceptor are checked only when a `mechListMIC`
+    /// is exchanged, against a name that keeps the first name component only. Authorize on this value.
+    pub fn client_principal(&self) -> Option<&ClientPrincipal> {
+        let NegotiatedProtocol::Kerberos(kerberos) = &self.protocol else {
+            return None;
+        };
+
+        if self.mic_needed && !self.mic_verified {
+            return None;
+        }
+
+        kerberos.client_principal()
+    }
+
     fn is_protocol_ntlm(&self) -> bool {
         matches!(&self.protocol, NegotiatedProtocol::Ntlm(_))
     }
 
     fn can_downgrade_ntlm(&self) -> bool {
-        self.package_list.ntlm
+        !self.remote_guard && self.package_list.ntlm
     }
 
     fn is_target_name_ip_address(address: &str) -> bool {
@@ -593,6 +783,18 @@ impl Negotiate {
                 .verify_mic_token(mic, &self.mech_types, crate::private::Sealed)?;
 
             self.mic_verified = true;
+        }
+
+        Ok(())
+    }
+
+    /// Fails unless the peer's `mechListMIC` was verified, when Remote Credential Guard is enabled.
+    fn check_remote_guard_mic(&self) -> Result<()> {
+        if self.remote_guard && !self.mic_verified {
+            return Err(Error::new(
+                ErrorKind::MessageAltered,
+                "remote credential guard requires the server to send a valid mechListMIC",
+            ));
         }
 
         Ok(())
@@ -669,7 +871,7 @@ impl SspiEx for Negotiate {
 }
 
 impl Sspi for Negotiate {
-    #[instrument(ret, level = "debug", fields(protocol = self.protocol.protocol_name()), skip(self))]
+    #[instrument(ret, level = "debug", fields(protocol = self.protocol.protocol_name(), buffers = ?token.summary()), skip_all)]
     fn complete_auth_token(&mut self, token: &mut [SecurityBuffer]) -> Result<SecurityStatus> {
         match &mut self.protocol {
             NegotiatedProtocol::Pku2u(pku2u) => pku2u.complete_auth_token(token),
@@ -891,5 +1093,143 @@ impl<'a> Negotiate {
                 "cannot change password for this protocol",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod u2u_tests {
+    use picky_asn1::restricted_string::IA5String;
+    use picky_asn1::wrapper::{Asn1SequenceOf, ExplicitContextTag0, ExplicitContextTag1, IntegerAsn1};
+    use picky_krb::constants::types::NT_PRINCIPAL;
+    use picky_krb::crypto::CipherSuite;
+    use picky_krb::data_types::{KerberosStringAsn1, PrincipalName};
+    use secrecy::SecretSlice;
+
+    use super::*;
+    use crate::kerberos::test_data::fake_server;
+    use crate::{AuthIdentityBuffers, KeytabIdentity, Username};
+
+    fn kerberos_acceptor(identities: Vec<AuthIdentity>, user: Option<CredentialsBuffers>) -> Negotiate {
+        let mut protocol = fake_server();
+        let server = protocol.server.as_mut().unwrap();
+        server.client = Some(Username::new_down_level_logon_name("user", "EXAMPLE").unwrap());
+        server.user = user;
+
+        Negotiate {
+            state: NegotiateState::default(),
+            protocol: NegotiatedProtocol::Kerberos(protocol),
+            package_list: PackageListConfig {
+                ntlm: true,
+                kerberos: true,
+                pku2u: false,
+            },
+            auth_identity: None,
+            client_computer_name: "acceptor".to_owned(),
+            enforce_kdc_ca_cert: false,
+            mode: NegotiateMode::Server(identities),
+            mech_types: Vec::new(),
+            mic_verified: false,
+            mic_needed: true,
+            authorizes_externally: false,
+            remote_guard: false,
+        }
+    }
+
+    fn keytab() -> Option<CredentialsBuffers> {
+        Some(CredentialsBuffers::Keytab(KeytabIdentity {
+            principal: Username::new_upn("host", "EXAMPLE.COM").unwrap(),
+            key: SecretSlice::from(vec![0; 32]),
+            key_enctype: CipherSuite::Aes256CtsHmacSha196,
+        }))
+    }
+
+    fn identity(account_name: &str) -> AuthIdentity {
+        AuthIdentity {
+            username: Username::new_down_level_logon_name(account_name, "EXAMPLE").unwrap(),
+            password: "password".to_owned().into(),
+        }
+    }
+
+    fn principal() -> ClientPrincipal {
+        let cname = PrincipalName {
+            name_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![NT_PRINCIPAL])),
+            name_string: ExplicitContextTag1::from(Asn1SequenceOf::from(vec![KerberosStringAsn1::from(
+                IA5String::from_string("user".to_owned()).unwrap(),
+            )])),
+        };
+        let crealm = KerberosStringAsn1::from(IA5String::from_string("EXAMPLE.COM".to_owned()).unwrap());
+
+        ClientPrincipal::from_ticket(&cname, &crealm)
+    }
+
+    fn with_principal(mut negotiate: Negotiate, mic_needed: bool, mic_verified: bool) -> Negotiate {
+        let NegotiatedProtocol::Kerberos(kerberos) = &mut negotiate.protocol else {
+            panic!("a Kerberos acceptor is expected");
+        };
+        kerberos.client_principal = Some(principal());
+        negotiate.mic_needed = mic_needed;
+        negotiate.mic_verified = mic_verified;
+
+        negotiate
+    }
+
+    #[test]
+    fn the_client_principal_is_withheld_until_the_mic_is_verified() {
+        let negotiate = with_principal(kerberos_acceptor(Vec::new(), keytab()), true, false);
+
+        assert!(negotiate.client_principal().is_none());
+    }
+
+    #[test]
+    fn the_client_principal_is_available_once_the_mic_is_verified() {
+        let negotiate = with_principal(kerberos_acceptor(Vec::new(), keytab()), true, true);
+
+        assert_eq!(negotiate.client_principal().unwrap().components(), ["user"]);
+    }
+
+    #[test]
+    fn the_client_principal_is_available_when_no_mic_is_needed() {
+        let negotiate = with_principal(kerberos_acceptor(Vec::new(), keytab()), false, false);
+
+        assert_eq!(negotiate.client_principal().unwrap().realm(), "EXAMPLE.COM");
+    }
+
+    #[test]
+    fn an_acceptor_that_authorizes_externally_does_not_need_an_identity() {
+        let mut negotiate = kerberos_acceptor(Vec::new(), keytab());
+        negotiate.authorizes_externally = true;
+
+        assert!(negotiate.set_auth_identity().is_ok());
+    }
+
+    #[test]
+    fn an_acceptor_without_identities_rejects_the_user() {
+        let password = Some(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers::default()));
+
+        for user in [None, password, keytab()] {
+            let error = kerberos_acceptor(Vec::new(), user).set_auth_identity().unwrap_err();
+
+            assert_eq!(error.error_type, ErrorKind::NoCredentials);
+        }
+    }
+
+    #[test]
+    fn a_kerberos_acceptor_accepts_a_listed_user() {
+        assert!(
+            kerberos_acceptor(vec![identity("user")], keytab())
+                .set_auth_identity()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_keytab_acceptor_with_identities_rejects_an_unlisted_user() {
+        let error = kerberos_acceptor(vec![identity("someone-else")], keytab())
+            .set_auth_identity()
+            .unwrap_err();
+
+        assert_eq!(error.error_type, ErrorKind::NoCredentials);
     }
 }

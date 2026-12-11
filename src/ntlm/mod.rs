@@ -17,13 +17,16 @@ pub use self::config::NtlmConfig;
 use super::channel_bindings::ChannelBindings;
 use crate::crypto::{HASH_SIZE, Rc4, compute_hmac_md5};
 use crate::generator::{GeneratorAcceptSecurityContext, GeneratorInitSecurityContext};
+use crate::security_buffer::BufferSummaryExt as _;
 use crate::utils::{extract_encrypted_data, save_decrypted_data};
+use secrecy::{ExposeSecret, SecretSlice};
+
 use crate::{
     AcceptSecurityContextResult, AcquireCredentialsHandleResult, AuthIdentity, AuthIdentityBuffers, BufferType,
     CertTrustStatus, ClientRequestFlags, ClientResponseFlags, ContextNames, ContextSizes, CredentialUse,
     DecryptionFlags, EncryptionFlags, Error, ErrorKind, FilledAcceptSecurityContext, FilledAcquireCredentialsHandle,
     FilledInitializeSecurityContext, InitializeSecurityContextResult, PACKAGE_ID_NONE, PackageCapabilities,
-    PackageInfo, Secret, SecurityBuffer, SecurityBufferFlags, SecurityBufferRef, SecurityPackageType, SecurityStatus,
+    PackageInfo, SecurityBuffer, SecurityBufferFlags, SecurityBufferRef, SecurityPackageType, SecurityStatus,
     ServerResponseFlags, Sspi, SspiEx, SspiImpl,
 };
 
@@ -90,8 +93,8 @@ pub struct Ntlm {
 
     signing: bool, // integrity
     sealing: bool, // confidentiality
-    send_signing_key: Secret<[u8; HASH_SIZE]>,
-    recv_signing_key: Secret<[u8; HASH_SIZE]>,
+    send_signing_key: SecretSlice<u8>,
+    recv_signing_key: SecretSlice<u8>,
     send_sealing_key: Option<Rc4>,
     recv_sealing_key: Option<Rc4>,
 
@@ -99,10 +102,8 @@ pub struct Ntlm {
     // If the NTLM is used as server, then our_seq_number is the server sequence number and remote seq_number is the client sequence number.
     our_seq_number: u32,
     remote_seq_number: u32,
-    // This flag is needed to correctly reset cipher state after MIC token generation/verification.
-    is_client: bool,
 
-    session_key: Option<[u8; SESSION_KEY_SIZE]>,
+    session_key: Option<SecretSlice<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +131,11 @@ struct AuthenticateMessage {
     mic: Option<Mic>,
     target_info: Vec<u8>,
     client_challenge: [u8; CHALLENGE_SIZE],
+    /// `NTProofStr` the peer sent (or computed, on the client side) in the NTLMv2 response.
+    nt_proof: [u8; HASH_SIZE],
+    /// `Time` field of the NTLMv2 client blob.
+    /// The proof covers it, and a client may fill it from its own clock instead of the challenge's `MsvAvTimestamp`.
+    timestamp: u64,
     encrypted_random_session_key: Option<[u8; ENCRYPTED_RANDOM_SESSION_KEY_SIZE]>,
 }
 
@@ -154,15 +160,14 @@ impl Ntlm {
 
             signing: true,
             sealing: true,
-            send_signing_key: Secret::new([0x00; HASH_SIZE]),
-            recv_signing_key: Secret::new([0x00; HASH_SIZE]),
+            send_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
+            recv_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
             send_sealing_key: None,
             recv_sealing_key: None,
             session_key: None,
 
             our_seq_number: 0,
             remote_seq_number: 0,
-            is_client: true,
         }
     }
 
@@ -186,15 +191,14 @@ impl Ntlm {
 
             signing: true,
             sealing: true,
-            send_signing_key: Secret::new([0x00; HASH_SIZE]),
-            recv_signing_key: Secret::new([0x00; HASH_SIZE]),
+            send_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
+            recv_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
             send_sealing_key: None,
             recv_sealing_key: None,
             session_key: None,
 
             our_seq_number: 0,
             remote_seq_number: 0,
-            is_client: true,
         }
     }
 
@@ -218,15 +222,14 @@ impl Ntlm {
 
             signing: true,
             sealing: true,
-            send_signing_key: Secret::new([0x00; HASH_SIZE]),
-            recv_signing_key: Secret::new([0x00; HASH_SIZE]),
+            send_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
+            recv_signing_key: SecretSlice::from(vec![0x00; HASH_SIZE]),
             send_sealing_key: None,
             recv_sealing_key: None,
             session_key: None,
 
             our_seq_number: 0,
             remote_seq_number: 0,
-            is_client: true,
         }
     }
 
@@ -250,47 +253,6 @@ impl Ntlm {
             acceptor: vec![],
             application_data: token.to_vec(),
         });
-    }
-
-    /// Resets the cipher state.
-    ///
-    /// According to the specification, we need to reset ciphers before and after MIC token generation/verification.
-    /// [3.2.5.1 NTLM RC4 Key State for MechListMIC and First Signed Message](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-spng/f38ae8e3-847d-4829-b933-5ac1911a00ba):
-    /// > When NTLM is negotiated, the SPNG server MUST set OriginalHandle to ServerHandle before generating the mechListMIC,
-    /// > then set ServerHandle to OriginalHandle after generating the mechListMIC. This results in the RC4 key state
-    /// > being the same for the mechListMIC and for the first message signed by the application.
-    /// >
-    /// > Because the RC4 key state is the same for the mechListMIC and for the first message signed by the application,
-    /// > the SPNEGO Extension server MUST set OriginalHandle to ClientHandle before validating the mechListMIC and then
-    /// > set ClientHandle to OriginalHandle after validating the mechListMIC.
-    fn reset_cipher_state(&mut self) -> crate::Result<()> {
-        use crate::ntlm::messages::computations::generate_signing_key;
-        use crate::ntlm::messages::{CLIENT_SEAL_MAGIC, CLIENT_SIGN_MAGIC, SERVER_SEAL_MAGIC, SERVER_SIGN_MAGIC};
-
-        let session_key = self.session_key.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorKind::OutOfSequence,
-                "the session key is not established, cannot reset cipher state",
-            )
-        })?;
-
-        if self.is_client {
-            self.send_signing_key = generate_signing_key(session_key.as_ref(), CLIENT_SIGN_MAGIC);
-            self.recv_signing_key = generate_signing_key(session_key.as_ref(), SERVER_SIGN_MAGIC);
-            self.send_sealing_key = Some(Rc4::new(
-                generate_signing_key(session_key.as_ref(), CLIENT_SEAL_MAGIC).as_ref(),
-            ));
-            self.recv_sealing_key = Some(Rc4::new(
-                generate_signing_key(session_key.as_ref(), SERVER_SEAL_MAGIC).as_ref(),
-            ));
-        } else {
-            self.send_signing_key = generate_signing_key(session_key, SERVER_SIGN_MAGIC);
-            self.recv_signing_key = generate_signing_key(session_key, CLIENT_SIGN_MAGIC);
-            self.send_sealing_key = Some(Rc4::new(generate_signing_key(session_key, SERVER_SEAL_MAGIC).as_ref()));
-            self.recv_sealing_key = Some(Rc4::new(generate_signing_key(session_key, CLIENT_SEAL_MAGIC).as_ref()));
-        }
-
-        Ok(())
     }
 
     /// Returns the next sequence number for outgoing messages and increments the internal counter.
@@ -370,8 +332,6 @@ impl Ntlm {
         &mut self,
         builder: FilledAcceptSecurityContext<'_, <Self as SspiImpl>::CredentialsHandle>,
     ) -> crate::Result<AcceptSecurityContextResult> {
-        self.is_client = false;
-
         let input = builder
             .input
             .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "Input buffers must be specified"))?;
@@ -417,8 +377,6 @@ impl Ntlm {
         &mut self,
         builder: &mut FilledInitializeSecurityContext<'_, '_, <Self as SspiImpl>::CredentialsHandle>,
     ) -> crate::Result<InitializeSecurityContextResult> {
-        self.is_client = true;
-
         trace!(?builder);
 
         let status = match self.state {
@@ -557,7 +515,7 @@ impl Sspi for Ntlm {
         server::complete_authenticate(self)
     }
 
-    #[instrument(level = "debug", ret, fields(state = ?self.state), skip(self, _flags))]
+    #[instrument(level = "debug", ret, fields(state = ?self.state, buffers = ?message.summary()), skip_all)]
     fn encrypt_message(
         &mut self,
         _flags: EncryptionFlags,
@@ -581,7 +539,7 @@ impl Sspi for Ntlm {
 
         let sequence_number = self.our_seq_num();
 
-        let digest = compute_digest(self.send_signing_key.as_ref(), sequence_number, &data_to_sign)?;
+        let digest = compute_digest(self.send_signing_key.expose_secret(), sequence_number, &data_to_sign)?;
 
         // Encrypt writable Data buffers in-place. If all data buffers are SECBUFFER_READONLY,
         // skip encryption (sign-only mode). The RC4 state is not advanced for skipped buffers,
@@ -602,7 +560,7 @@ impl Sspi for Ntlm {
         Ok(SecurityStatus::Ok)
     }
 
-    #[instrument(level = "debug", ret, fields(state = ?self.state), skip(self))]
+    #[instrument(level = "debug", ret, fields(state = ?self.state, buffers = ?message.summary()), skip_all)]
     fn decrypt_message(&mut self, message: &mut [SecurityBufferRef<'_>]) -> crate::Result<DecryptionFlags> {
         if self.recv_sealing_key.is_none() {
             self.complete_auth_token(&mut [])?;
@@ -653,7 +611,7 @@ impl Sspi for Ntlm {
                 acc
             });
 
-        let digest = compute_digest(self.recv_signing_key.as_ref(), sequence_number, &data_to_sign)?;
+        let digest = compute_digest(self.recv_signing_key.expose_secret(), sequence_number, &data_to_sign)?;
         self.check_signature(sequence_number, &digest, signature)?;
 
         Ok(DecryptionFlags::empty())
@@ -701,9 +659,9 @@ impl Sspi for Ntlm {
 
     #[instrument(level = "debug", fields(state = ?self.state), skip(self))]
     fn query_context_session_key(&self) -> crate::Result<crate::SessionKeys> {
-        if let Some(session_key) = self.session_key {
+        if let Some(session_key) = self.session_key.as_ref() {
             Ok(crate::SessionKeys {
-                session_key: session_key.to_vec().into(),
+                session_key: session_key.clone(),
             })
         } else {
             Err(Error::new(
@@ -736,7 +694,7 @@ impl Sspi for Ntlm {
         SecurityBufferRef::find_buffer(message, BufferType::Token)?; // check if exists
 
         let data = SecurityBufferRef::find_buffer_mut(message, BufferType::Data)?;
-        let digest = compute_digest(self.send_signing_key.as_ref(), sequence_number, data.data())?;
+        let digest = compute_digest(self.send_signing_key.expose_secret(), sequence_number, data.data())?;
 
         self.compute_checksum(message, sequence_number, &digest)?;
 
@@ -751,7 +709,7 @@ impl Sspi for Ntlm {
         SecurityBufferRef::find_buffer(message, BufferType::Token)?; // check if exists
 
         let data = SecurityBufferRef::find_buffer(message, BufferType::Data)?;
-        let digest = compute_digest(self.recv_signing_key.as_ref(), sequence_number, data.data())?;
+        let digest = compute_digest(self.recv_signing_key.expose_secret(), sequence_number, data.data())?;
 
         let signature = SecurityBufferRef::find_buffer(message, BufferType::Token)?;
         self.check_signature(sequence_number, &digest, signature.data())?;
@@ -766,7 +724,7 @@ impl SspiEx for Ntlm {
         // If `self.identity` is already set, it means that the NTLM has accepted the final authentication message,
         // and read username/domain from it. In this case, we only update the password.
         if let Some(credentials) = &mut self.identity {
-            if credentials.password.as_ref().as_ref().is_empty() {
+            if credentials.password.expose_secret().as_ref().is_empty() {
                 let identity: AuthIdentityBuffers = identity.into();
                 credentials.password = identity.password;
             }
@@ -781,20 +739,20 @@ impl SspiEx for Ntlm {
 
     #[instrument(level = "trace", ret, fields(state = ?self.state), skip(self))]
     fn custom_set_auth_identities(&mut self, identities: Vec<Self::AuthenticationData>) -> crate::Result<()> {
-        if identities.is_empty() {
+        let Some(first_identity) = identities.first() else {
             return Err(Error::new(ErrorKind::NoCredentials, "no credentials provided"));
-        }
+        };
 
         // Set identity from the first candidate (for wire user/domain
         // during complete_authenticate), without going through
         // custom_set_auth_identity which would also set allowed_identities.
         if let Some(credentials) = &mut self.identity {
-            if credentials.password.as_ref().as_ref().is_empty() {
-                let identity: AuthIdentityBuffers = identities[0].clone().into();
+            if credentials.password.expose_secret().as_ref().is_empty() {
+                let identity: AuthIdentityBuffers = first_identity.clone().into();
                 credentials.password = identity.password;
             }
         } else {
-            self.identity = Some(identities[0].clone().into());
+            self.identity = Some(first_identity.clone().into());
         }
 
         self.allowed_identities = Some(identities.into_iter().map(AuthIdentityBuffers::from).collect());
@@ -803,60 +761,37 @@ impl SspiEx for Ntlm {
     }
 
     fn verify_mic_token(&mut self, signature: &[u8], data: &[u8], _: crate::private::Sealed) -> crate::Result<()> {
-        // We reset the cipher state before and after MIC token verification.
-        //
-        // [3.2.5.1 NTLM RC4 Key State for MechListMIC and First Signed Message](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-spng/f38ae8e3-847d-4829-b933-5ac1911a00ba):
-        // > When NTLM is negotiated, the SPNG server MUST set OriginalHandle to ServerHandle before generating the mechListMIC,
-        // > then set ServerHandle to OriginalHandle after generating the mechListMIC. This results in the RC4 key state
-        // > being the same for the mechListMIC and for the first message signed by the application.
-        // >
-        // > Because the RC4 key state is the same for the mechListMIC and for the first message signed by the application,
-        // > the SPNEGO Extension server MUST set OriginalHandle to ClientHandle before validating the mechListMIC and then
-        // > set ClientHandle to OriginalHandle after validating the mechListMIC.
-
         if self.recv_sealing_key.is_none() {
             self.complete_auth_token(&mut [])?;
-        } else {
-            self.reset_cipher_state()?;
         }
 
         let seq_number = self.remote_seq_num();
 
-        let digest = compute_digest(self.recv_signing_key.as_ref(), seq_number, data)?;
-        self.check_signature(seq_number, &digest, signature)?;
+        let digest = compute_digest(self.recv_signing_key.expose_secret(), seq_number, data)?;
 
-        self.reset_cipher_state()?;
-
-        Ok(())
+        // MS-SPNG 3.2.5.1 / 3.3.5.1: the MIC must not advance the application's RC4 handle.
+        let original_recv_sealing_key = self.recv_sealing_key.clone();
+        let result = self.check_signature(seq_number, &digest, signature);
+        self.recv_sealing_key = original_recv_sealing_key;
+        result
     }
 
     fn generate_mic_token(&mut self, data: &[u8], _: crate::private::Sealed) -> crate::Result<Vec<u8>> {
-        // We reset the cipher state before and after MIC token generation.
-        //
-        // [3.2.5.1 NTLM RC4 Key State for MechListMIC and First Signed Message](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-spng/f38ae8e3-847d-4829-b933-5ac1911a00ba):
-        // > When NTLM is negotiated, the SPNG server MUST set OriginalHandle to ServerHandle before generating the mechListMIC,
-        // > then set ServerHandle to OriginalHandle after generating the mechListMIC. This results in the RC4 key state
-        // > being the same for the mechListMIC and for the first message signed by the application.
-        // >
-        // > Because the RC4 key state is the same for the mechListMIC and for the first message signed by the application,
-        // > the SPNEGO Extension server MUST set OriginalHandle to ClientHandle before validating the mechListMIC and then
-        // > set ClientHandle to OriginalHandle after validating the mechListMIC.
-
         if self.send_sealing_key.is_none() {
             self.complete_auth_token(&mut [])?;
-        } else {
-            self.reset_cipher_state()?;
         }
 
         let seq_number = self.our_seq_num();
 
-        let digest = compute_digest(self.send_signing_key.as_ref(), seq_number, data)?;
+        let digest = compute_digest(self.send_signing_key.expose_secret(), seq_number, data)?;
 
         let mut mic_token = vec![0; SIGNATURE_SIZE];
         let mut message = [SecurityBufferRef::token_buf(&mut mic_token)];
-        self.compute_checksum(&mut message, seq_number, &digest)?;
-
-        self.reset_cipher_state()?;
+        // MS-SPNG 3.2.5.1 / 3.3.5.1: restore only the handle used to sign the MIC.
+        let original_send_sealing_key = self.send_sealing_key.clone();
+        let result = self.compute_checksum(&mut message, seq_number, &digest);
+        self.send_sealing_key = original_send_sealing_key;
+        result?;
 
         Ok(mic_token)
     }
@@ -885,6 +820,8 @@ impl AuthenticateMessage {
         mic: Option<Mic>,
         target_info: Vec<u8>,
         client_challenge: [u8; CHALLENGE_SIZE],
+        nt_proof: [u8; HASH_SIZE],
+        timestamp: u64,
         encrypted_random_session_key: Option<[u8; ENCRYPTED_RANDOM_SESSION_KEY_SIZE]>,
     ) -> Self {
         Self {
@@ -892,6 +829,8 @@ impl AuthenticateMessage {
             mic,
             target_info,
             client_challenge,
+            nt_proof,
+            timestamp,
             encrypted_random_session_key,
         }
     }

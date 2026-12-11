@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use anyhow::Context;
 use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs};
-use sspi::KerberosConfig;
+use sspi::{KdcResolution, KerberosConfig};
 use url::Url;
 use wasm_bindgen::prelude::*;
 
@@ -168,10 +168,7 @@ impl DpapiConfig {
         // if kdc_proxy_url does not exit, give url parser a empty string, it will fail anyway and map to a None
         let kerberos_config = Url::parse(kdc_proxy_url.unwrap_or_default().as_str())
             .ok()
-            .map(|url| KerberosConfig {
-                kdc_url: Some(url),
-                client_computer_name: computer_name.clone(),
-            });
+            .map(|url| KerberosConfig::new(KdcResolution::KdcUrl(Some(url)), computer_name.clone()));
 
         match command {
             Command::Encrypt { sid, secret } => Ok(Box::pin(dpapi::n_crypt_protect_secret::<WasmTransport>(
@@ -189,21 +186,22 @@ impl DpapiConfig {
                 },
             ))
             .await?),
-            Command::Decrypt { blob } => Ok(Box::pin(dpapi::n_crypt_unprotect_secret::<WasmTransport>(
-                CryptUnprotectSecretArgs {
-                    blob: &blob,
-                    server: &server,
-                    proxy,
-                    username: &username,
-                    password: password.into(),
-                    client_computer_name: Some(computer_name),
-                    network_client: &mut network_client,
-                    kerberos_config,
-                },
-            ))
-            .await?
-            .as_ref()
-            .to_owned()),
+            Command::Decrypt { blob } => Ok(secrecy::ExposeSecret::expose_secret(
+                &Box::pin(dpapi::n_crypt_unprotect_secret::<WasmTransport>(
+                    CryptUnprotectSecretArgs {
+                        blob: &blob,
+                        server: &server,
+                        proxy,
+                        username: &username,
+                        password: password.into(),
+                        client_computer_name: Some(computer_name),
+                        network_client: &mut network_client,
+                        kerberos_config,
+                    },
+                ))
+                .await?,
+            )
+            .to_vec()),
         }
     }
 }

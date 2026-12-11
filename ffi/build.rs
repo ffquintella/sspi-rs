@@ -126,20 +126,21 @@ fn main() {
         }
 
         fs::write(&merged_def_file, merged_content).expect("Failed to write merged .def file");
-        println!("cargo:rustc-link-arg=/DEF:{}", merged_def_file.display());
+        println!("cargo:rustc-cdylib-link-arg=/DEF:{}", merged_def_file.display());
     }
 
     if !is_running_tests {
         let mut csbindgen_builder = csbindgen::Builder::default()
             .input_extern_file("src/logging.rs")
-            .input_extern_file("src/sspi/common.rs")
-            .input_extern_file("src/sspi/sec_handle.rs")
-            .input_extern_file("src/sspi/sec_pkg_info.rs")
+            .input_extern_file("src/network_client.rs")
+            .input_extern_file("src/sspi/common/mod.rs")
+            .input_extern_file("src/sspi/sec_handle/mod.rs")
+            .input_extern_file("src/sspi/sec_pkg_info/mod.rs")
             .input_extern_file("src/sspi/sec_winnt_auth_identity.rs")
             .input_extern_file("src/sspi/security_tables.rs")
             .input_extern_file("src/sspi/sec_buffer.rs")
-            .input_extern_file("src/sspi/sspi_data_types.rs");
-
+            .input_extern_file("../crates/ffi-types/src/sspi/functions.rs")
+            .input_extern_file("../crates/ffi-types/src/sspi/mod.rs");
         #[cfg(feature = "dpapi")]
         {
             csbindgen_builder = csbindgen_builder

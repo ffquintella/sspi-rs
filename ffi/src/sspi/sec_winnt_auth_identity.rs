@@ -1,11 +1,20 @@
 use std::ptr::copy_nonoverlapping;
 use std::slice::from_raw_parts;
 
-use libc::{c_char, c_void};
-use sspi::utf16string::ZeroizedUtf16String;
-use sspi::{
-    AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, NonEmpty, Result, Secret, Utf16String, Utf16StringExt,
+#[cfg(feature = "tsssp")]
+pub use ffi_types::sspi::{CredSspCred, CredSspSubmitType};
+pub use ffi_types::sspi::{
+    SEC_WINNT_AUTH_IDENTITY_ANSI, SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_VERSION,
+    SEC_WINNT_AUTH_IDENTITY_VERSION_2, SecWinntAuthIdentityA, SecWinntAuthIdentityEx2, SecWinntAuthIdentityExA,
+    SecWinntAuthIdentityExW, SecWinntAuthIdentityW,
 };
+use ffi_types::sspi::{SecWChar, SecurityStatus};
+use libc::c_void;
+#[cfg(any(target_os = "windows", feature = "tsssp"))]
+use secrecy::ExposeSecretMut;
+use secrecy::{ExposeSecret, SecretBox, SecretSlice};
+use sspi::utf16string::ZeroizedUtf16String;
+use sspi::{AuthIdentityBuffers, CredentialsBuffers, Error, ErrorKind, NonEmpty, Result, Utf16String, Utf16StringExt};
 #[cfg(feature = "scard")]
 use sspi::{SmartCardIdentityBuffers, SmartCardType};
 #[cfg(windows)]
@@ -15,146 +24,26 @@ use windows::Win32::Security::Credentials::CredIsMarshaledCredentialW;
 #[cfg(feature = "tsssp")]
 use windows::Win32::Security::Credentials::{CREDUI_INFOW, CredUIPromptForWindowsCredentialsW};
 
-use super::sspi_data_types::{SecWChar, SecurityStatus};
 use crate::utils::{credentials_str_into_bytes, into_raw_ptr};
-
-pub const SEC_WINNT_AUTH_IDENTITY_ANSI: u32 = 0x1;
-pub const SEC_WINNT_AUTH_IDENTITY_UNICODE: u32 = 0x2;
 
 /// Environment variable name for specifying PKCS11 module path.
 pub const PKCS11_MODULE_PATH_ENV: &str = "SSPI_PKCS11_MODULE_PATH";
 
-#[repr(C)]
-pub struct SecWinntAuthIdentityW {
-    pub user: *const u16,
-    pub user_length: u32,
-    pub domain: *const u16,
-    pub domain_length: u32,
-    pub password: *const u16,
-    pub password_length: u32,
-    pub flags: u32,
-}
+/// Path to the PEM file with the CA certificate used to verify the KDC certificate.
+#[cfg(feature = "scard")]
+pub const SCARD_CA_CERT_PATH_ENV: &str = "SSPI_SCARD_CA_CERT_PATH";
 
-#[repr(C)]
-pub struct SecWinntAuthIdentityA {
-    pub user: *const c_char,
-    pub user_length: u32,
-    pub domain: *const c_char,
-    pub domain_length: u32,
-    pub password: *const c_char,
-    pub password_length: u32,
-    pub flags: u32,
-}
-
-pub const SEC_WINNT_AUTH_IDENTITY_VERSION: u32 = 0x200;
-
-#[derive(Debug)]
-#[repr(C)]
-pub struct SecWinntAuthIdentityExW {
-    pub version: u32,
-    pub length: u32,
-    pub user: *const u16,
-    pub user_length: u32,
-    pub domain: *const u16,
-    pub domain_length: u32,
-    pub password: *const u16,
-    pub password_length: u32,
-    pub flags: u32,
-    pub package_list: *const u16,
-    pub package_list_length: u32,
-}
-
-#[repr(C)]
-pub struct SecWinntAuthIdentityExA {
-    pub version: u32,
-    pub length: u32,
-    pub user: *const c_char,
-    pub user_length: u32,
-    pub domain: *const c_char,
-    pub domain_length: u32,
-    pub password: *const c_char,
-    pub password_length: u32,
-    pub flags: u32,
-    pub package_list: *const c_char,
-    pub package_list_length: u32,
-}
-
-pub const SEC_WINNT_AUTH_IDENTITY_VERSION_2: u32 = 0x201;
-
-/// [SEC_WINNT_AUTH_IDENTITY_EX2](https://learn.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-sec_winnt_auth_identity_ex2)
+/// The CA certificate used to verify the KDC certificate.
 ///
-/// ```not_rust
-/// typedef struct _SEC_WINNT_AUTH_IDENTITY_EX2 {
-///   unsigned long  Version;
-///   unsigned short cbHeaderLength;
-///   unsigned long  cbStructureLength;
-///   unsigned long  UserOffset;
-///   unsigned short UserLength;
-///   unsigned long  DomainOffset;
-///   unsigned short DomainLength;
-///   unsigned long  PackedCredentialsOffset;
-///   unsigned short PackedCredentialsLength;
-///   unsigned long  Flags;
-///   unsigned long  PackageListOffset;
-///   unsigned short PackageListLength;
-/// } SEC_WINNT_AUTH_IDENTITY_EX2, *PSEC_WINNT_AUTH_IDENTITY_EX2;
-/// ```
-#[derive(Debug)]
-#[repr(C)]
-pub struct SecWinntAuthIdentityEx2 {
-    pub version: u32,
-    pub cb_header_length: u16,
-    pub cb_structure_length: u32,
-    pub user_offset: u32,
-    pub user_length: u16,
-    pub domain_offset: u32,
-    pub domain_length: u16,
-    pub packed_credentials_offset: u32,
-    pub packed_credentials_length: u16,
-    pub flags: u32,
-    pub package_list_offset: u32,
-    pub package_list_length: u16,
-}
+/// *Note.* The variable value should be one-line base64 string containing ASN1 DER certificate data.
+/// It takes precedence over [SCARD_CA_CERT_PATH_ENV].
+#[cfg(feature = "scard")]
+pub const SCARD_CA_CERT_DATA_ENV: &str = "SSPI_SCARD_CA_CERT_DATA";
 
-/// [CREDSPP_SUBMIT_TYPE](https://learn.microsoft.com/en-us/windows/win32/api/credssp/ne-credssp-credspp_submit_type)
+/// Environment variable that makes the KDC certificate verification of the smart card logon mandatory.
 ///
-/// ```not_rust
-/// typedef enum _CREDSSP_SUBMIT_TYPE {
-///   CredsspPasswordCreds = 2,
-///   CredsspSchannelCreds = 4,
-///   CredsspCertificateCreds = 13,
-///   CredsspSubmitBufferBoth = 50,
-///   CredsspSubmitBufferBothOld = 51,
-///   CredsspCredEx = 100
-/// } CREDSPP_SUBMIT_TYPE;
-/// ```
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-#[repr(C)]
-pub enum CredSspSubmitType {
-    CredsspPasswordCreds = 2,
-    CredsspSchannelCreds = 4,
-    CredsspCertificateCreds = 13,
-    CredsspSubmitBufferBoth = 50,
-    CredsspSubmitBufferBothOld = 51,
-    CredsspCredEx = 100,
-}
-
-/// [CREDSSP_CRED](https://learn.microsoft.com/en-us/windows/win32/api/credssp/ns-credssp-credssp_cred)
-///
-/// ```not_rust
-/// typedef struct _CREDSSP_CRED {
-///   CREDSPP_SUBMIT_TYPE Type;
-///   PVOID               pSchannelCred;
-///   PVOID               pSpnegoCred;
-/// } CREDSSP_CRED, *PCREDSSP_CRED;
-/// ```
-#[derive(Debug)]
-#[repr(C)]
-pub struct CredSspCred {
-    pub submit_type: CredSspSubmitType,
-    pub p_schannel_cred: *const c_void,
-    pub p_spnego_cred: *const c_void,
-}
+/// It is read when a Kerberos or Negotiate context is created, and only `1` or `true` (case-insensitive) enable it.
+pub(crate) const SCARD_ENFORCE_CA_ENV: &str = "SSPI_SCARD_ENFORCE_CA";
 
 /// Returns auth identity version and flags.
 ///
@@ -389,32 +278,32 @@ pub unsafe fn auth_data_to_identity_buffers_a(
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
         let username_data = unsafe { credentials_str_into_bytes(auth_data.user, user_length) };
-        let user = Utf16String::from_utf8_bytes(username_data)?.to_bytes_le();
+        let user = Utf16String::from_utf8_bytes(username_data.expose_secret())?.to_bytes_le();
 
         let domain_length = auth_data.domain_length.try_into()?;
         // SAFETY:
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
         let domain_data = unsafe { credentials_str_into_bytes(auth_data.domain, domain_length) };
-        let domain = Utf16String::from_utf8_bytes(domain_data)?.to_bytes_le();
+        let domain = Utf16String::from_utf8_bytes(domain_data.expose_secret())?.to_bytes_le();
 
         let password_length = auth_data.password_length.try_into()?;
         // SAFETY:
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
-        let password_data = unsafe { credentials_str_into_bytes(auth_data.password, password_length) };
-        let password = Utf16String::from_utf8_bytes(password_data)?.to_bytes_le();
+        let password_data: SecretSlice<u8> = unsafe { credentials_str_into_bytes(auth_data.password, password_length) };
+        let password = password_to_utf16le(&password_data)?;
 
         // Try to collect credentials for the emulated/system-provided smart card.
         #[cfg(feature = "scard")]
-        if let Ok(scard_creds) = collect_smart_card_creds(user.clone(), domain.clone(), password.clone()) {
+        if let Some(scard_creds) = try_collect_smart_card_creds(user.clone(), domain.clone(), password.clone())? {
             return Ok(CredentialsBuffers::SmartCard(scard_creds));
         }
 
         Ok(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
             user: Utf16String::from_bytes_le(user)?,
             domain: Utf16String::from_bytes_le(domain)?,
-            password: ZeroizedUtf16String::from_bytes_le(password)?.into(),
+            password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
         }))
     } else {
         let auth_data = p_auth_data.cast::<SecWinntAuthIdentityA>();
@@ -428,32 +317,32 @@ pub unsafe fn auth_data_to_identity_buffers_a(
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
         let username_data = unsafe { credentials_str_into_bytes(auth_data.user, user_length) };
-        let user = Utf16String::from_utf8_bytes(username_data)?.to_bytes_le();
+        let user = Utf16String::from_utf8_bytes(username_data.expose_secret())?.to_bytes_le();
 
         let domain_length = auth_data.domain_length.try_into()?;
         // SAFETY:
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
         let domain_data = unsafe { credentials_str_into_bytes(auth_data.domain, domain_length) };
-        let domain = Utf16String::from_utf8_bytes(domain_data)?.to_bytes_le();
+        let domain = Utf16String::from_utf8_bytes(domain_data.expose_secret())?.to_bytes_le();
 
         let password_length = auth_data.password_length.try_into()?;
         // SAFETY:
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
-        let password_data = unsafe { credentials_str_into_bytes(auth_data.password, password_length) };
-        let password = Utf16String::from_utf8_bytes(password_data)?.to_bytes_le();
+        let password_data: SecretSlice<u8> = unsafe { credentials_str_into_bytes(auth_data.password, password_length) };
+        let password = password_to_utf16le(&password_data)?;
 
         // Try to collect credentials for the emulated/system-provided smart card.
         #[cfg(feature = "scard")]
-        if let Ok(scard_creds) = collect_smart_card_creds(user.clone(), domain.clone(), password.clone()) {
+        if let Some(scard_creds) = try_collect_smart_card_creds(user.clone(), domain.clone(), password.clone())? {
             return Ok(CredentialsBuffers::SmartCard(scard_creds));
         }
 
         Ok(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
             user: Utf16String::from_bytes_le(user)?,
             domain: Utf16String::from_bytes_le(domain)?,
-            password: ZeroizedUtf16String::from_bytes_le(password)?.into(),
+            password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
         }))
     }
 }
@@ -520,16 +409,20 @@ pub unsafe fn auth_data_to_identity_buffers_w(
     // SAFETY:
     // - Credentials pointers can be NULL.
     // - If credentials are not NULL, then the caller is responsible for the data validity.
-    let user = unsafe { credentials_str_into_bytes(user.cast(), usize::try_from(user_len)? * 2) };
+    let user = unsafe { credentials_str_into_bytes(user.cast(), usize::try_from(user_len)? * 2) }
+        .expose_secret()
+        .to_vec();
     // SAFETY:
     // - Credentials pointers can be NULL.
     // - If credentials are not NULL, then the caller is responsible for the data validity.
-    let domain = unsafe { credentials_str_into_bytes(domain.cast(), usize::try_from(domain_len)? * 2) };
-    let password: Secret<Vec<u8>> =
+    let domain = unsafe { credentials_str_into_bytes(domain.cast(), usize::try_from(domain_len)? * 2) }
+        .expose_secret()
+        .to_vec();
+    let password: SecretSlice<u8> =
         // SAFETY:
         // - Credentials pointers can be NULL.
         // - If credentials are not NULL, then the caller is responsible for the data validity.
-        unsafe { credentials_str_into_bytes(password.cast(), usize::try_from(password_len)? * 2) }.into();
+        unsafe { credentials_str_into_bytes(password.cast(), usize::try_from(password_len)? * 2) };
 
     let mut username = user.clone();
     username.extend_from_slice(&[0, 0]);
@@ -543,15 +436,194 @@ pub unsafe fn auth_data_to_identity_buffers_w(
 
     // Try to collect credentials for the emulated/system-provided smart card.
     #[cfg(feature = "scard")]
-    if let Ok(scard_creds) = collect_smart_card_creds(user.clone(), domain.clone(), password.as_ref().to_vec()) {
+    if let Some(scard_creds) = try_collect_smart_card_creds(user.clone(), domain.clone(), password.clone())? {
         return Ok(CredentialsBuffers::SmartCard(scard_creds));
     }
 
     Ok(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
         user: Utf16String::from_bytes_le(user)?,
         domain: Utf16String::from_bytes_le(domain)?,
-        password: ZeroizedUtf16String::from_bytes_le(password.as_ref())?.into(),
+        password: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
     }))
+}
+
+/// The environment variable that selects the smart card type.
+#[cfg(feature = "scard")]
+const SCARD_TYPE_ENV: &str = "SSPI_SCARD_TYPE";
+
+/// Converts a UTF-8 password to UTF-16LE. The intermediate UTF-16 string is zeroized on drop.
+fn password_to_utf16le(password: &SecretSlice<u8>) -> Result<SecretSlice<u8>> {
+    let utf16 = SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_utf8_bytes(
+        password.expose_secret(),
+    )?)));
+
+    Ok(utf16.expose_secret().0.to_bytes_le().into())
+}
+
+/// Collects smart card credentials only if the smart card type is selected explicitly.
+///
+/// Returns `Ok(None)` when `SSPI_SCARD_TYPE` is not set, so the caller falls back to password logon.
+/// Once the smart card type is selected, a collection failure is an error.
+/// The password is never used as a PIN fallback.
+#[cfg(feature = "scard")]
+fn try_collect_smart_card_creds(
+    username: Vec<u8>,
+    domain: Vec<u8>,
+    pin: SecretSlice<u8>,
+) -> Result<Option<SmartCardIdentityBuffers>> {
+    if std::env::var_os(SCARD_TYPE_ENV).is_none() {
+        return Ok(None);
+    }
+
+    collect_smart_card_creds(username, domain, pin).map(Some)
+}
+
+/// Collects smart card logon credentials and the optional KDC CA certificate from the environment.
+///
+/// An unreadable or malformed CA certificate is an error.
+/// Logging on without the requested KDC verification is unsafe.
+/// The CA certificate is shared by the emulated and system-provided smart cards.
+#[cfg(feature = "scard")]
+fn collect_smart_card_creds(
+    username: Vec<u8>,
+    domain: Vec<u8>,
+    pin: SecretSlice<u8>,
+) -> Result<SmartCardIdentityBuffers> {
+    let mut credentials = collect_smart_card_logon_creds(username, domain, pin)?;
+    credentials.ca_cert = ca_cert_from_env()?;
+
+    Ok(credentials)
+}
+
+/// Reads the optional KDC CA certificate from the environment.
+///
+/// Reads the [SCARD_ENFORCE_CA_ENV] environment variable.
+pub(crate) fn enforce_kdc_ca_cert_from_env() -> bool {
+    std::env::var(SCARD_ENFORCE_CA_ENV).is_ok_and(|value| enforce_kdc_ca_cert_from_value(&value))
+}
+
+/// Only an explicit truthy value enables the requirement.
+fn enforce_kdc_ca_cert_from_value(value: &str) -> bool {
+    let value = value.trim();
+
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+/// See [SCARD_CA_CERT_DATA_ENV] and [SCARD_CA_CERT_PATH_ENV].
+#[cfg(feature = "scard")]
+fn ca_cert_from_env() -> Result<Option<sspi::CertificateRaw>> {
+    let data = read(SCARD_CA_CERT_DATA_ENV)?;
+    let path = if data.is_none() {
+        read(SCARD_CA_CERT_PATH_ENV)?
+    } else {
+        None
+    };
+
+    return ca_cert_from_values(data.as_deref(), path.as_deref());
+
+    fn read(name: &str) -> Result<Option<String>> {
+        match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(Error::new(
+                ErrorKind::InvalidParameter,
+                format!("{name} env variable contains invalid unicode data"),
+            )),
+        }
+    }
+}
+
+/// Parses the optional KDC CA certificate.
+///
+/// `data` is a one-line base64 string with ASN1 DER certificate data.
+/// Surrounding whitespace is ignored.
+/// `path` is a path to a PEM certificate file.
+/// `data` wins if both are set.
+/// A value that is set but cannot be read or parsed is an error.
+#[cfg(feature = "scard")]
+fn ca_cert_from_values(data: Option<&str>, path: Option<&str>) -> Result<Option<sspi::CertificateRaw>> {
+    let invalid = |err: &dyn std::fmt::Display| {
+        Error::new(
+            ErrorKind::InvalidParameter,
+            format!(
+                "failed to read the CA certificate from {SCARD_CA_CERT_DATA_ENV} or {SCARD_CA_CERT_PATH_ENV}: {err}"
+            ),
+        )
+    };
+
+    let cert = if let Some(data) = data {
+        use base64::Engine;
+
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(data.trim())
+            .map_err(|err| invalid(&err))?;
+
+        picky::x509::Cert::from_der(&der).map_err(|err| invalid(&err))?
+    } else if let Some(path) = path {
+        let pem = std::fs::read_to_string(path).map_err(|err| invalid(&err))?;
+
+        picky::x509::Cert::from_pem_str(&pem).map_err(|err| invalid(&err))?
+    } else {
+        return Ok(None);
+    };
+
+    let der = cert.to_der().map_err(|err| invalid(&err))?;
+
+    Ok(Some(sspi::CertificateRaw::try_from(der).map_err(|err| invalid(&err))?))
+}
+
+#[cfg(all(test, feature = "scard"))]
+mod ca_cert_tests {
+    use super::ca_cert_from_values;
+
+    const LAB_CERT_PEM: &str = include_str!("../../../test_assets/kdc_cert.cer");
+    const LAB_CERT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_assets/kdc_cert.cer");
+    const OTHER_CERT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_assets/pw11.cer");
+
+    /// The one-line base64 DER form of the lab certificate, which is its PEM body without the line breaks.
+    fn lab_cert_base64() -> String {
+        LAB_CERT_PEM.lines().filter(|line| !line.starts_with("-----")).collect()
+    }
+
+    fn lab_cert_der() -> Vec<u8> {
+        picky::x509::Cert::from_pem_str(LAB_CERT_PEM).unwrap().to_der().unwrap()
+    }
+
+    fn der(values: (Option<&str>, Option<&str>)) -> Vec<u8> {
+        ca_cert_from_values(values.0, values.1).unwrap().unwrap().into()
+    }
+
+    #[test]
+    fn data_value_is_read_as_one_line_base64_der() {
+        assert_eq!(der((Some(&lab_cert_base64()), None)), lab_cert_der());
+    }
+
+    #[test]
+    fn data_value_with_surrounding_whitespace_is_accepted() {
+        let data = format!("\n  {}\r\n", lab_cert_base64());
+
+        assert_eq!(der((Some(&data), None)), lab_cert_der());
+    }
+
+    #[test]
+    fn path_value_is_read_as_a_pem_file() {
+        assert_eq!(der((None, Some(LAB_CERT_PATH))), lab_cert_der());
+    }
+
+    #[test]
+    fn data_value_wins_over_path_value() {
+        assert_eq!(der((Some(&lab_cert_base64()), Some(OTHER_CERT_PATH))), lab_cert_der());
+    }
+
+    #[test]
+    fn malformed_data_value_is_an_error_even_if_the_path_is_valid() {
+        assert!(ca_cert_from_values(Some("not base64 der"), Some(LAB_CERT_PATH)).is_err());
+    }
+
+    #[test]
+    fn data_value_that_is_base64_but_not_a_certificate_is_an_error() {
+        assert!(ca_cert_from_values(Some("AAAA"), Some(LAB_CERT_PATH)).is_err());
+    }
 }
 
 /// Collects credentials for smart card logon.
@@ -565,21 +637,23 @@ pub unsafe fn auth_data_to_identity_buffers_w(
 ///   environment variables must be set.
 /// * If the user wants to use emulated scard, then the SSPI_SCARD_TYPE=emulated and [winscard]-related environment variables must be set.
 #[cfg(feature = "scard")]
-fn collect_smart_card_creds(
+fn collect_smart_card_logon_creds(
     mut username: Vec<u8>,
     mut domain: Vec<u8>,
-    mut pin: Vec<u8>,
+    pin: SecretSlice<u8>,
 ) -> Result<SmartCardIdentityBuffers> {
     use std::env;
 
     use sspi::{U16CString, U16CStringExt, Utf16String, Utf16StringExt};
 
-    const SCARD_TYPE_ENV: &str = "SSPI_SCARD_TYPE";
     const SCARD_EMULATED: &str = "emulated";
     const SCARD_SYSTEM_PROVIDED: &str = "system";
 
     username = U16CString::from_bytes_le_truncate(&username)?.to_bytes();
-    pin = U16CString::from_bytes_le_truncate(&pin)?.to_bytes();
+    // The PIN is truncated at the first NUL terminator and is zeroized on drop on every path.
+    let pin: SecretBox<ZeroizedUtf16String> = SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le_truncate(
+        pin.expose_secret(),
+    )?));
 
     if !username.contains(&b'@') {
         username.extend_from_slice(&[b'@', 0]);
@@ -601,31 +675,35 @@ fn collect_smart_card_creds(
 
     match scard_type.as_str() {
         SCARD_EMULATED => {
-            use winscard::{DEFAULT_CARD_NAME, MICROSOFT_DEFAULT_CSP, SmartCardInfo};
+            use winscard::{SmartCardInfo, card_identity};
 
             let SmartCardInfo {
                 container_name,
                 pin: scard_pin,
                 auth_cert_der,
                 auth_pk_pem,
-                auth_pk: _,
+                auth_pk,
                 reader,
             } = SmartCardInfo::try_from_env()?;
+
+            // `card_identity` fails for the keys the emulated smart card cannot work with, so such credentials are
+            // rejected here instead of during the logon.
+            let identity = card_identity(auth_pk.expose_secret())?;
 
             info!("Emulated smart card credentials have been collected. Process with scard-based logon.");
 
             Ok(SmartCardIdentityBuffers {
                 username: Utf16String::from_bytes_le(username)?,
                 certificate: auth_cert_der.clone().try_into()?,
-                card_name: NonEmpty::new(DEFAULT_CARD_NAME.into()),
+                ca_cert: None,
+                card_name: NonEmpty::new(identity.name.into()),
                 reader_name: reader.name.as_ref().into(),
                 container_name: NonEmpty::new(container_name.as_ref().into()),
-                csp_name: MICROSOFT_DEFAULT_CSP.into(),
-                pin: ZeroizedUtf16String::from_bytes_le(pin)?.into(),
-                private_key_pem: NonEmpty::new(auth_pk_pem.as_ref().into()),
-                scard_type: SmartCardType::Emulated {
-                    scard_pin: scard_pin.into(),
-                },
+                csp_name: identity.provider_name.into(),
+                pin,
+                private_key_pem: NonEmpty::new(ZeroizedUtf16String(auth_pk_pem.expose_secret().into()))
+                    .map(|v| SecretBox::new(Box::new(v))),
+                scard_type: SmartCardType::Emulated { scard_pin },
             })
         }
         SCARD_SYSTEM_PROVIDED => {
@@ -663,11 +741,12 @@ fn collect_smart_card_creds(
             Ok(SmartCardIdentityBuffers {
                 username: Utf16String::from_bytes_le(username)?,
                 certificate: certificate.try_into()?,
+                ca_cert: None,
                 card_name,
                 reader_name: Utf16String::from_bytes_le(reader_name)?,
                 container_name,
                 csp_name: Utf16String::from_bytes_le(csp_name)?,
-                pin: ZeroizedUtf16String::from_bytes_le(pin)?.into(),
+                pin,
                 private_key_pem: None,
                 scard_type: SmartCardType::SystemProvided {
                     pkcs11_module_path: pkcs11_module.into(),
@@ -802,7 +881,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_a(p_auth_data: *const c_void) -
 
     let mut username = vec![0_u8; username_len.try_into()?];
     let mut domain = vec![0_u8; domain_len.try_into()?];
-    let mut password = Secret::new(vec![0_u8; password_len.try_into()?]);
+    let mut password = SecretBox::new(Box::new(vec![0_u8; password_len.try_into()?]));
 
     // Knowing the actual sizes, we can unpack credentials into prepared buffers.
     //
@@ -816,7 +895,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_a(p_auth_data: *const c_void) -
             &mut username_len,
             Some(PSTR::from_raw(domain.as_mut_ptr().cast())),
             Some(&mut domain_len),
-            Some(PSTR::from_raw(password.as_mut().as_mut_ptr().cast())),
+            Some(PSTR::from_raw(password.expose_secret_mut().as_mut_ptr().cast())),
             &mut password_len,
         )
     };
@@ -839,9 +918,9 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_a(p_auth_data: *const c_void) -
 
     if domain_len == 0 {
         // Sometimes username can be formatted as `DOMAIN\username`.
-        if let Some(index) = username.find('\\') {
-            auth_identity_buffers.domain = Utf16String::from_str(&username[0..index]);
-            auth_identity_buffers.user = Utf16String::from_str(&username[(index + 1)..]);
+        if let Some((domain, user)) = username.split_once('\\') {
+            auth_identity_buffers.domain = Utf16String::from_str(domain);
+            auth_identity_buffers.user = Utf16String::from_str(user);
         } else {
             auth_identity_buffers.user = Utf16String::from_str(username);
         }
@@ -857,9 +936,9 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_a(p_auth_data: *const c_void) -
     // In the `auth_identity_buffers` structure we hold credentials as raw wide string without NULL-terminator bytes.
     // The `CredUnPackAuthenticationBufferW` function always returns credentials as strings.
     // So, password data is a C string and we need to delete the NULL terminator.
-    password.as_mut().pop();
-    let password = str::from_utf8(password.as_ref())?;
-    auth_identity_buffers.password = ZeroizedUtf16String(Utf16String::from_str(password)).into();
+    password.expose_secret_mut().pop();
+    let password = str::from_utf8(password.expose_secret())?;
+    auth_identity_buffers.password = SecretBox::new(Box::new(ZeroizedUtf16String(Utf16String::from_str(password))));
 
     Ok(CredentialsBuffers::AuthIdentity(auth_identity_buffers))
 }
@@ -874,7 +953,7 @@ pub fn unpack_sec_winnt_auth_identity_ex2_w(_p_auth_data: *const c_void) -> Resu
 
 #[cfg(all(feature = "scard", target_os = "windows"))]
 #[instrument(level = "trace", ret)]
-fn handle_smart_card_creds(mut username: Vec<u8>, password: Secret<Vec<u8>>) -> Result<CredentialsBuffers> {
+fn handle_smart_card_creds(mut username: Vec<u8>, password: SecretSlice<u8>) -> Result<CredentialsBuffers> {
     use std::ptr::null_mut;
 
     use sspi::credssp::NStatusCode;
@@ -937,8 +1016,9 @@ fn handle_smart_card_creds(mut username: Vec<u8>, password: Secret<Vec<u8>>) -> 
 
     let creds = CredentialsBuffers::SmartCard(SmartCardIdentityBuffers {
         certificate: raw_certificate.try_into()?,
+        ca_cert: ca_cert_from_env()?,
         reader_name: reader_name.into(),
-        pin: ZeroizedUtf16String::from_bytes_le(password.as_ref())?.into(),
+        pin: SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le(password.expose_secret())?)),
         username: Utf16String::from_bytes_le(username)?,
         card_name: None,
         container_name: NonEmpty::new(key_container_name.into()),
@@ -1044,7 +1124,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
 
     let mut username = vec![0_u8; usize::try_from(username_len)? * 2];
     let mut domain = vec![0_u8; usize::try_from(domain_len)? * 2];
-    let mut password = Secret::new(vec![0_u8; usize::try_from(password_len)? * 2]);
+    let mut password = SecretBox::new(Box::new(vec![0_u8; usize::try_from(password_len)? * 2]));
 
     // SAFETY: `p_auth_data` is guaranteed to be non-null due to the prior check.
     let result = unsafe {
@@ -1056,7 +1136,7 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
             &mut username_len,
             Some(PWSTR::from_raw(domain.as_mut_ptr().cast())),
             Some(&mut domain_len),
-            Some(PWSTR::from_raw(password.as_mut().as_mut_ptr().cast())),
+            Some(PWSTR::from_raw(password.expose_secret_mut().as_mut_ptr().cast())),
             &mut password_len,
         )
     };
@@ -1077,10 +1157,10 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
         // The `handle_smart_card_creds` function expects credentials in a form of raw wide strings without NULL-terminator bytes.
         // The `CredUnPackAuthenticationBufferW` function always returns credentials as strings.
         // So, password data is a wide C string and we need to delete the NULL terminator.
-        let new_len = password.as_ref().len() - 2;
-        password.as_mut().truncate(new_len);
+        let new_len = password.expose_secret().len().saturating_sub(2);
+        let truncated = SecretSlice::from(password.expose_secret().get(..new_len).unwrap_or_default().to_vec());
 
-        return handle_smart_card_creds(username, password);
+        return handle_smart_card_creds(username, truncated);
     }
 
     let mut auth_identity_buffers = AuthIdentityBuffers::default();
@@ -1092,19 +1172,10 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
     auth_identity_buffers.user = Utf16String::from_bytes_le(username)?;
 
     if domain_len == 0 {
-        // '\\' char in UTF-16LE encoding.
-        const BACK_SLASH_UTF16: [u8; 2] = [b'\\', 0];
         // Sometimes username can be formatted as `DOMAIN\username`.
-        if let Some(index) = auth_identity_buffers
-            .user
-            .as_bytes_le()
-            .windows(2)
-            .position(|b| b == BACK_SLASH_UTF16)
-        {
-            auth_identity_buffers.domain =
-                Utf16String::from_bytes_le(&auth_identity_buffers.user.as_bytes_le()[0..index])?;
-            auth_identity_buffers.user =
-                Utf16String::from_bytes_le(&auth_identity_buffers.user.as_bytes_le()[(index + 2)..])?;
+        if let Some((domain, user)) = auth_identity_buffers.user.to_string().split_once('\\') {
+            auth_identity_buffers.domain = Utf16String::from_str(domain);
+            auth_identity_buffers.user = Utf16String::from_str(user);
         }
     } else {
         // In the `auth_identity_buffers` structure we hold credentials as raw wide string without NULL-terminator bytes.
@@ -1116,18 +1187,20 @@ pub unsafe fn unpack_sec_winnt_auth_identity_ex2_w_sized(
 
     // Try to collect credentials for the emulated smart card.
     #[cfg(feature = "scard")]
-    if let Ok(scard_creds) = collect_smart_card_creds(
+    if let Some(scard_creds) = try_collect_smart_card_creds(
         auth_identity_buffers.user.to_bytes_le(),
         auth_identity_buffers.domain.to_bytes_le(),
-        password.as_ref().to_vec(),
-    ) {
+        SecretSlice::from(password.expose_secret().clone()),
+    )? {
         return Ok(CredentialsBuffers::SmartCard(scard_creds));
     }
 
     // In the `auth_identity_buffers` structure we hold credentials as raw wide string without NULL-terminator bytes.
     // The `CredUnPackAuthenticationBufferW` function always returns credentials as strings.
     // So, password data is a wide C string and we need to delete the NULL terminator.
-    auth_identity_buffers.password = ZeroizedUtf16String::from_bytes_le_truncate(password.as_ref())?.into();
+    auth_identity_buffers.password = SecretBox::new(Box::new(ZeroizedUtf16String::from_bytes_le_truncate(
+        password.expose_secret(),
+    )?));
 
     Ok(CredentialsBuffers::AuthIdentity(auth_identity_buffers))
 }
@@ -1311,36 +1384,15 @@ mod tests {
         let identity = identity.cast::<SecWinntAuthIdentityW>();
         let identity = unsafe { identity.as_mut() }.expect("identity is not null");
 
-        let user_length = identity
-            .user_length
-            .try_into()
-            .expect("user_length should fit into usize");
-        let password_length = identity
-            .password_length
-            .try_into()
-            .expect("password_length should fit into usize");
-        let domain_length = identity
-            .domain_length
-            .try_into()
-            .expect("domain_length should fit into usize");
+        // Each pointer is valid for the length stored next to it.
+        let utf16_to_string = |ptr: *const u16, len: u32| {
+            String::from_utf16(unsafe { from_raw_parts(ptr, len.try_into().expect("length should fit into usize")) })
+                .expect("value is a correct utf-16 string")
+        };
 
-        assert_eq!(
-            "user",
-            String::from_utf16(unsafe { from_raw_parts(identity.user, user_length) })
-                .expect("user is a correct utf-16 string")
-        );
-
-        assert_eq!(
-            "pass",
-            String::from_utf16(unsafe { from_raw_parts(identity.password, password_length) })
-                .expect("password is a correct utf-16 string")
-        );
-
-        assert_eq!(
-            "domain",
-            String::from_utf16(unsafe { from_raw_parts(identity.domain, domain_length) })
-                .expect("domain is a correct utf-16 string")
-        );
+        assert_eq!("user", utf16_to_string(identity.user, identity.user_length));
+        assert_eq!("pass", utf16_to_string(identity.password, identity.password_length));
+        assert_eq!("domain", utf16_to_string(identity.domain, identity.domain_length));
 
         let auth_data = ptr::from_mut(identity).cast();
         let status = unsafe { SspiFreeAuthIdentity(auth_data) };
@@ -1396,6 +1448,28 @@ mod tests {
             let status = SspiFreeAuthIdentity(null_mut::<c_void>());
 
             assert_eq!(status, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod enforce_kdc_ca_cert_tests {
+    use super::enforce_kdc_ca_cert_from_value;
+
+    // oracle: mutant only the explicit values 1 and true enable the requirement, so that a flag like 0 does not
+    #[test]
+    fn only_explicit_values_enable_the_kdc_ca_requirement() {
+        for (value, expected) in [
+            ("1", true),
+            ("true", true),
+            ("TRUE", true),
+            (" True ", true),
+            ("0", false),
+            ("false", false),
+            ("", false),
+            ("yes", false),
+        ] {
+            assert_eq!(enforce_kdc_ca_cert_from_value(value), expected, "value {value:?}");
         }
     }
 }

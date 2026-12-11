@@ -13,15 +13,17 @@ use std::path::Path;
 use cryptoki::context::{CInitializeArgs, Pkcs11};
 use cryptoki::object::{Attribute, AttributeType, CertificateType, ObjectClass};
 use picky_asn1::wrapper::Utf8StringAsn1;
-use picky_asn1_x509::{Certificate, ExtendedKeyUsage, ExtensionView, GeneralName, oids};
+use picky_asn1_x509::{Certificate, ExtendedKeyUsage, ExtensionView, GeneralName, PublicKey, oids};
 use sspi::{Error, ErrorKind, Result, Utf16String, Utf16StringExt};
-use winscard::MICROSOFT_DEFAULT_CSP;
+use winscard::{MICROSOFT_DEFAULT_CSP, MICROSOFT_DEFAULT_KSP};
 
 use crate::winscard::piv::try_get_piv_container_name;
 
 /// Environment variable that specifies a custom CSP name.
 ///
-/// If not set, the default CSP name will be used: [MICROSOFT_DEFAULT_CSP].
+/// If not set, the default provider is selected by the certificate key type:
+/// * [MICROSOFT_DEFAULT_KSP] for EC certificates (the legacy CSP cannot work with EC keys);
+/// * [MICROSOFT_DEFAULT_CSP] otherwise.
 const CSP_NAME_VAR: &str = "SSPI_CSP_NAME";
 
 /// System smart card information.
@@ -111,6 +113,9 @@ pub fn smart_card_info(username: &[u8], pkcs11_module: &Path) -> Result<SystemSm
 
         let csp_name = if let Ok(csp) = env::var(CSP_NAME_VAR) {
             Cow::Owned(csp)
+        } else if is_ec_certificate(&certificate) {
+            // The legacy CSP cannot work with EC keys.
+            Cow::Borrowed(MICROSOFT_DEFAULT_KSP)
         } else {
             Cow::Borrowed(MICROSOFT_DEFAULT_CSP)
         };
@@ -132,6 +137,16 @@ pub fn smart_card_info(username: &[u8], pkcs11_module: &Path) -> Result<SystemSm
         ErrorKind::NoCredentials,
         "smart card does not contain suitable credentials",
     ))
+}
+
+/// Returns `true` if the DER-encoded certificate contains an EC public key.
+fn is_ec_certificate(certificate: &[u8]) -> bool {
+    picky_asn1_der::from_bytes::<Certificate>(certificate).is_ok_and(|certificate| {
+        matches!(
+            certificate.tbs_certificate.subject_public_key_info.subject_public_key,
+            PublicKey::Ec(_)
+        )
+    })
 }
 
 /// Validates smart card certificate.
@@ -247,7 +262,21 @@ mod tests {
     use picky::x509::Cert;
     use picky_asn1_x509::Certificate;
 
-    use super::{extract_upn_from_certificate, validate_certificate};
+    use super::{extract_upn_from_certificate, is_ec_certificate, validate_certificate};
+
+    fn der(pem: &str) -> Vec<u8> {
+        Cert::from_pem_str(pem).unwrap().to_der().unwrap()
+    }
+
+    #[test]
+    fn ec_certificate_detection() {
+        let ec = der(include_str!("../../../test_assets/ec_p256.cer"));
+        let rsa = der(include_str!("../../../test_assets/pw11.cer"));
+
+        assert!(is_ec_certificate(&ec));
+        assert!(!is_ec_certificate(&rsa));
+        assert!(!is_ec_certificate(&[1, 2, 3]));
+    }
 
     #[test]
     fn upn_extraction() {
@@ -260,15 +289,9 @@ mod tests {
 
     #[test]
     fn valid_scard_certificate() {
-        let certificate = Cert::from_pem_str(include_str!("../../../test_assets/pw11.cer"))
-            .unwrap()
-            .to_der()
-            .unwrap();
-        // The following certificate has "pW11@ExAmPlE.cOm" UPN.
-        let cert_uppercase_upn = Cert::from_pem_str(include_str!("../../../test_assets/pw11_upper_case_upn.cer"))
-            .unwrap()
-            .to_der()
-            .unwrap();
+        let certificate = der(include_str!("../../../test_assets/pw11.cer"));
+        // The UPN of this certificate is "pW11@ExAmPlE.cOm".
+        let cert_uppercase_upn = der(include_str!("../../../test_assets/pw11_upper_case_upn.cer"));
 
         validate_certificate(&certificate, "pw11@example.com").expect("certificate is valid");
         validate_certificate(&cert_uppercase_upn, "pw11@example.com").expect("certificate is valid");
@@ -276,29 +299,27 @@ mod tests {
 
     #[test]
     fn invalid_scard_certificate() {
-        let cert_without_upn = Cert::from_pem_str(include_str!("../../../test_assets/pw11_without_upn.cer"))
-            .unwrap()
-            .to_der()
-            .unwrap();
-        let cert_without_ext_key_usage =
-            Cert::from_pem_str(include_str!("../../../test_assets/pw11_without_ext_key_usage.cer"))
-                .unwrap()
-                .to_der()
-                .unwrap();
-        let cert_without_scard_logon =
-            Cert::from_pem_str(include_str!("../../../test_assets/pw11_without_scard_logon.cer"))
-                .unwrap()
-                .to_der()
-                .unwrap();
-        let cert_without_client_auth =
-            Cert::from_pem_str(include_str!("../../../test_assets/pw11_without_client_auth.cer"))
-                .unwrap()
-                .to_der()
-                .unwrap();
+        let invalid_certificates = [
+            (
+                "without UPN",
+                der(include_str!("../../../test_assets/pw11_without_upn.cer")),
+            ),
+            (
+                "without extended key usage",
+                der(include_str!("../../../test_assets/pw11_without_ext_key_usage.cer")),
+            ),
+            (
+                "without smart card logon",
+                der(include_str!("../../../test_assets/pw11_without_scard_logon.cer")),
+            ),
+            (
+                "without client auth",
+                der(include_str!("../../../test_assets/pw11_without_client_auth.cer")),
+            ),
+        ];
 
-        assert!(validate_certificate(&cert_without_upn, "pw11@example.com").is_err());
-        assert!(validate_certificate(&cert_without_ext_key_usage, "pw11@example.com").is_err());
-        assert!(validate_certificate(&cert_without_scard_logon, "pw11@example.com").is_err());
-        assert!(validate_certificate(&cert_without_client_auth, "pw11@example.com").is_err());
+        for (name, certificate) in &invalid_certificates {
+            assert!(validate_certificate(certificate, "pw11@example.com").is_err(), "{name}");
+        }
     }
 }

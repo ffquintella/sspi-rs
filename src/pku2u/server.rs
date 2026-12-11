@@ -41,7 +41,7 @@ use picky_krb::messages::{ApReq, AsRep, AsReq, EncAsRepPart, EncKdcRepPart, KdcR
 use picky_krb::negoex::NegoexMessage;
 use picky_krb::negoex::data_types::MessageType;
 use picky_krb::negoex::messages::{Exchange, Nego, Verify};
-use picky_krb::pkinit::{AuthPack, DhRepInfo, KdcDhKeyInfo, KrbFinished, PaPkAsRep, PaPkAsReq, Pku2uNegoReq};
+use picky_krb::pkinit::{DhAuthPack, DhRepInfo, KdcDhKeyInfo, KrbFinished, PaPkAsRep, PaPkAsReq, Pku2uNegoReq};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::SeedableRng as _;
 use sha1::{Digest, Sha1};
@@ -62,12 +62,14 @@ use crate::builders::FilledAcceptSecurityContext;
 use crate::crypto::compute_md5_channel_bindings_hash;
 use crate::generator::YieldPointLocal;
 use crate::pk_init::{DH_NONCE_LEN, Wrapper, generate_signer_info};
+use secrecy::{ExposeSecret, SecretSlice};
+
 use crate::pku2u::cert_utils::validation::{
     extract_signing_certificate, validate_peer_p2p_certificate, validate_server_p2p_certificate,
 };
 use crate::utils::generate_random_symmetric_key;
 use crate::{
-    AcceptSecurityContextResult, BufferType, Error, ErrorKind, KERBEROS_VERSION, Result, Secret, SecurityBuffer,
+    AcceptSecurityContextResult, BufferType, Error, ErrorKind, KERBEROS_VERSION, Result, SecurityBuffer,
     SecurityStatus, ServerResponseFlags, SspiImpl, Username,
 };
 
@@ -216,7 +218,7 @@ pub(crate) async fn accept_security_context(
             server.negoex_messages.extend_from_slice(&mech_token);
             server.gss_api_messages.extend_from_slice(&as_req_exchange.exchange);
 
-            let (as_req, _): (AsReq, _) = extract_krb_rep(&as_req_exchange.exchange)?;
+            let as_req: AsReq = extract_krb_rep(&as_req_exchange.exchange)?;
             let as_rep = build_as_rep(server, &as_req)?;
 
             let exchange_data = picky_asn1_der::to_vec(&generate_neg(as_rep, AS_REP_TOKEN_ID))?;
@@ -274,7 +276,7 @@ pub(crate) async fn accept_security_context(
             check_sequence_number!(initiator_verify.header.sequence_num, server.next_seq_number());
             check_auth_scheme!(initiator_verify.auth_scheme, server.auth_scheme);
 
-            let (ap_req, _): (ApReq, _) = extract_krb_rep(&ap_req_exchange.exchange)?;
+            let ap_req: ApReq = extract_krb_rep(&ap_req_exchange.exchange)?;
             let validated = validate_ap_req(server, &ap_req)?;
 
             // Validate the initiator's transcript signature (NEGOEX `Verify`, RFC-4121-style GSS
@@ -302,7 +304,7 @@ pub(crate) async fn accept_security_context(
                 ));
             }
             let expected_initiator_checksum = checksum_suite.hasher().checksum(
-                validated.authenticator_subkey.as_ref(),
+                validated.authenticator_subkey.expose_secret(),
                 INITIATOR_SIGN,
                 &server.negoex_messages,
             )?;
@@ -327,7 +329,7 @@ pub(crate) async fn accept_security_context(
             )
             .clone();
             let mut rng = StdRng::try_from_rng(&mut SysRng)?;
-            let acceptor_subkey: Secret<Vec<u8>> = generate_random_symmetric_key(&encryption_type, &mut rng).into();
+            let acceptor_subkey: SecretSlice<u8> = generate_random_symmetric_key(&encryption_type, &mut rng).into();
             server.encryption_params.sub_session_key = Some(acceptor_subkey.clone());
 
             let exchange_seq_number = server.next_seq_number();
@@ -355,10 +357,11 @@ pub(crate) async fn accept_security_context(
             ap_rep_exchange.encode(&mut mech_token_out)?;
             ap_rep_exchange.encode(&mut server.negoex_messages)?;
 
-            let acceptor_checksum =
-                checksum_suite
-                    .hasher()
-                    .checksum(acceptor_subkey.as_ref(), ACCEPTOR_SIGN, &server.negoex_messages)?;
+            let acceptor_checksum = checksum_suite.hasher().checksum(
+                acceptor_subkey.expose_secret(),
+                ACCEPTOR_SIGN,
+                &server.negoex_messages,
+            )?;
             let verify = Verify::new(
                 MessageType::Verify,
                 server.conversation_id,
@@ -496,7 +499,7 @@ fn build_as_rep(server: &mut Pku2u, as_req: &AsReq) -> Result<AsRep> {
             ));
         }
     };
-    let auth_pack: AuthPack = picky_asn1_der::from_bytes(auth_pack_bytes)?;
+    let auth_pack: DhAuthPack = picky_asn1_der::from_bytes(auth_pack_bytes)?;
 
     // Content binding (RFC 4556 §3.2.1): `paChecksum` must be the SHA1 digest of `KDC-REQ-BODY`, which
     // binds this specific signed request to this specific AS-REQ and prevents it from being replayed
@@ -588,7 +591,7 @@ fn build_as_rep(server: &mut Pku2u, as_req: &AsReq) -> Result<AsRep> {
     server.dh_parameters.base = g;
     server.dh_parameters.modulus = p.clone();
     server.dh_parameters.q = q;
-    server.dh_parameters.private_key = server_private_key.clone();
+    server.dh_parameters.private_key = SecretSlice::from(server_private_key.clone());
     server.dh_parameters.other_public_key = Some(client_public_value.clone());
     server.dh_parameters.client_nonce = Some(
         client_nonce
@@ -777,7 +780,7 @@ struct ValidatedApReq {
     ctime: KerberosTime,
     cusec: Microseconds,
     client_time: OffsetDateTime,
-    authenticator_subkey: Secret<Vec<u8>>,
+    authenticator_subkey: SecretSlice<u8>,
     remote_seq_number: u32,
     peer_name: Username,
 }
@@ -794,14 +797,14 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
     let ticket_enc_part = &ap_req.0.ticket.0.0.enc_part.0;
     let ticket_cipher = CipherSuite::try_from(ticket_enc_part.etype.0.0.as_slice())?.cipher();
     let decoded_enc_ticket_part =
-        ticket_cipher.decrypt(ticket_key.as_ref(), TICKET_REP, &ticket_enc_part.cipher.0.0)?;
+        ticket_cipher.decrypt(ticket_key.expose_secret(), TICKET_REP, &ticket_enc_part.cipher.0.0)?;
     let enc_ticket_part: EncTicketPart = picky_asn1_der::from_bytes(&decoded_enc_ticket_part)?;
 
     let session_key = check_if_empty!(server.encryption_params.session_key.as_ref(), "session key is not set");
     let authenticator_enc_part = &ap_req.0.authenticator.0;
     let authenticator_cipher = CipherSuite::try_from(authenticator_enc_part.etype.0.0.as_slice())?.cipher();
     let decoded_authenticator = authenticator_cipher.decrypt(
-        session_key.as_ref(),
+        session_key.expose_secret(),
         AP_REQ_AUTHENTICATOR,
         &authenticator_enc_part.cipher.0.0,
     )?;
@@ -882,13 +885,12 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
             format!("unexpected authenticator checksum type: {:?}", checksum.0.cksumtype.0.0),
         ));
     }
-    let checksum_value = &checksum.0.checksum.0.0;
-    if checksum_value.len() < 24 {
+    let Some((checksum_value, checksum_extensions)) = checksum.0.checksum.0.0.split_first_chunk::<24>() else {
         return Err(Error::new(
             ErrorKind::InvalidToken,
             "authenticator checksum is too short",
         ));
-    }
+    };
 
     // Channel bindings (RFC 4121 §4.1.1): bytes [4..20) must be either the MD5 hash of the negotiated
     // channel bindings (if we were given any) or all-zero (if not).
@@ -903,7 +905,7 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
         ));
     }
 
-    let authenticator_subkey: Secret<Vec<u8>> = subkey
+    let authenticator_subkey: SecretSlice<u8> = subkey
         .0
         .as_ref()
         .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "authenticator has no subkey"))?
@@ -917,13 +919,12 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
     // The "Finished" extension (draft-zhu-pku2u §6): a checksum over the whole AS-REQ/AS-REP GSS-API
     // transcript, proving the initiator saw the exact AS-REP we sent (and thus that nothing tampered
     // with it in transit).
-    let finished_extension =
-        find_authenticator_extension(&checksum_value[24..], GSS_EXTS_FINISHED).ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidToken,
-                "authenticator checksum has no Finished (GSS_EXTS_FINISHED) extension",
-            )
-        })?;
+    let finished_extension = find_authenticator_extension(checksum_extensions, GSS_EXTS_FINISHED).ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidToken,
+            "authenticator checksum has no Finished (GSS_EXTS_FINISHED) extension",
+        )
+    })?;
     let finished: KrbFinished = picky_asn1_der::from_bytes(finished_extension)?;
     let checksum_suite = check_if_empty!(
         server.encryption_params.encryption_type.as_ref(),
@@ -932,7 +933,7 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
     .cipher()
     .checksum_type();
     let expected_finished_checksum = checksum_suite.hasher().checksum(
-        authenticator_subkey.as_ref(),
+        authenticator_subkey.expose_secret(),
         KEY_USAGE_FINISHED,
         &server.gss_api_messages,
     )?;
@@ -945,7 +946,10 @@ fn validate_ap_req(server: &mut Pku2u, ap_req: &ApReq) -> Result<ValidatedApReq>
 
     let remote_seq_number = parse_authenticator_seq_number(seq_number)
         .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "authenticator has no sequence number"))?;
-    let principal = cname.0.name_string.0[0].to_string();
+    let Some(principal) = cname.0.name_string.0.first() else {
+        return Err(Error::new(ErrorKind::InvalidToken, "authenticator cname is empty"));
+    };
+    let principal = principal.to_string();
     let (domain, account_name) = principal
         .split_once('\\')
         .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "PKU2U initiator name is not qualified"))?;

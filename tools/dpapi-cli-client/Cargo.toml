@@ -8,10 +8,11 @@ publish = false
 xflags = "0.3"
 tokio = { version = "1.43", features = ["rt-multi-thread"] }
 url = "2.5"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
+secrecy = "0.10"
 sspi = { path = "../..", features = ["network_client"] }
-uuid = { version = "1.15", features = ["std"] }
+uuid = { version = "1.23", features = ["std"] }
 dpapi.path = "../../crates/dpapi"
 dpapi-transport.path = "../../crates/dpapi-transport"
 dpapi-native-transport.path = "../../crates/dpapi-native-transport"

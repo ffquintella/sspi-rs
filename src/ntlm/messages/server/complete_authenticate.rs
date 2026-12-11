@@ -1,3 +1,4 @@
+use secrecy::{ExposeSecret, SecretSlice};
 use tracing::debug;
 
 use crate::SecurityStatus;
@@ -61,12 +62,12 @@ pub(crate) fn complete_authenticate(context: &mut Ntlm) -> crate::Result<Securit
                 continue;
             }
         };
-        let (_, key_exchange_key) = match compute_ntlm_v2_response(
+        let (nt_challenge_response, key_exchange_key) = match compute_ntlm_v2_response(
             authenticate_message.client_challenge.as_ref(),
             challenge_message.server_challenge.as_ref(),
             authenticate_message.target_info.as_ref(),
             ntlm_v2_hash.as_ref(),
-            challenge_message.timestamp,
+            authenticate_message.timestamp,
         ) {
             Ok(result) => result,
             Err(e) => {
@@ -74,6 +75,15 @@ pub(crate) fn complete_authenticate(context: &mut Ntlm) -> crate::Result<Securit
                 continue;
             }
         };
+
+        // The MIC is optional, so it cannot be the only proof of the password:
+        // a client may omit it, and nothing else would then tie the exchange to the credentials.
+        // The NT proof is an HMAC keyed with the password-derived hash, so it must match for the candidate.
+        if nt_challenge_response.first_chunk::<HASH_SIZE>() != Some(&authenticate_message.nt_proof) {
+            debug!("candidate skipped: NT proof mismatch");
+            continue;
+        }
+
         let session_key = match authenticate_message.encrypted_random_session_key.map_or(
             Ok(key_exchange_key),
             |encrypted_random_session_key| {
@@ -99,10 +109,10 @@ pub(crate) fn complete_authenticate(context: &mut Ntlm) -> crate::Result<Securit
             context.send_signing_key = generate_signing_key(session_key.as_ref(), SERVER_SIGN_MAGIC);
             context.recv_signing_key = generate_signing_key(session_key.as_ref(), CLIENT_SIGN_MAGIC);
             context.send_sealing_key = Some(Rc4::new(
-                generate_signing_key(session_key.as_ref(), SERVER_SEAL_MAGIC).as_ref(),
+                generate_signing_key(session_key.as_ref(), SERVER_SEAL_MAGIC).expose_secret(),
             ));
             context.recv_sealing_key = Some(Rc4::new(
-                generate_signing_key(session_key.as_ref(), CLIENT_SEAL_MAGIC).as_ref(),
+                generate_signing_key(session_key.as_ref(), CLIENT_SEAL_MAGIC).expose_secret(),
             ));
 
             // Replace identity with the matched candidate (wire user/domain
@@ -110,7 +120,7 @@ pub(crate) fn complete_authenticate(context: &mut Ntlm) -> crate::Result<Securit
             // identity so downstream consumers get the authenticated result.
             debug!(candidate_index = i, "credential candidate matched");
             context.identity = Some(candidate);
-            context.session_key = Some(session_key);
+            context.session_key = Some(SecretSlice::from(session_key.to_vec()));
             context.state = NtlmState::Final;
 
             return Ok(SecurityStatus::Ok);
@@ -137,8 +147,14 @@ fn check_mic_correctness(
         // we need empty the MIC part of auth. message and then will come back the MIC.
         let mic = mic.as_ref().unwrap();
         let mut authenticate_message = authenticate_message.to_vec();
-        authenticate_message[usize::from(mic.offset)..usize::from(mic.offset) + MESSAGE_INTEGRITY_CHECK_SIZE]
-            .clone_from_slice(&[0x00; MESSAGE_INTEGRITY_CHECK_SIZE]);
+        let mic_start = usize::from(mic.offset);
+        let Some(mic_buf) = authenticate_message.get_mut(mic_start..mic_start + MESSAGE_INTEGRITY_CHECK_SIZE) else {
+            return Err(crate::Error::new(
+                crate::ErrorKind::MessageAltered,
+                "invalid MIC offset in the authenticate message",
+            ));
+        };
+        mic_buf.clone_from_slice(&[0x00; MESSAGE_INTEGRITY_CHECK_SIZE]);
         let calculated_mic = compute_message_integrity_check(
             negotiate_message,
             challenge_message,

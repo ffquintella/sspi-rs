@@ -8,11 +8,12 @@ use dpapi_pdu::rpc::{
 use dpapi_transport::{ConnectOptions, ProxyOptions, Transport};
 use picky_asn1_x509::enveloped_data::{ContentEncryptionAlgorithmIdentifier, KeyEncryptionAlgorithmIdentifier};
 use picky_asn1_x509::{AesMode, AesParameters};
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use sspi::credssp::SspiContext;
 use sspi::negotiate::ProtocolConfig;
 use sspi::network_client::AsyncNetworkClient;
 use sspi::ntlm::NtlmConfig;
-use sspi::{AuthIdentity, Credentials, KerberosConfig, Negotiate, NegotiateConfig, Secret, Username};
+use sspi::{AuthIdentity, Credentials, KerberosConfig, Negotiate, NegotiateConfig, Username};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -36,6 +37,9 @@ pub enum ClientError {
 
     #[error("failed to set rustls crypto provider")]
     CryptoProvider,
+
+    #[error("security trailer pad length ({0}) exceeds the response stub data length")]
+    InvalidPadLength(usize),
 }
 
 fn get_epm_contexts() -> Vec<ContextElement> {
@@ -120,19 +124,25 @@ fn process_ept_map_result(response: &Response) -> Result<u16> {
 
 #[instrument(level = "trace", ret)]
 fn process_get_key_result(response: &Response, security_trailer: Option<SecurityTrailer>) -> Result<GroupKeyEnvelope> {
-    let pad_length = response.stub_data.len()
-        - security_trailer
-            .as_ref()
-            .map(|sec_trailer| usize::from(sec_trailer.pad_length))
-            .unwrap_or_default();
+    let pad_length = security_trailer
+        .as_ref()
+        .map(|sec_trailer| usize::from(sec_trailer.pad_length))
+        .unwrap_or_default();
     trace!(pad_length);
 
-    let data = &response.stub_data[..pad_length];
+    let Some(data) = response
+        .stub_data
+        .len()
+        .checked_sub(pad_length)
+        .and_then(|data_len| response.stub_data.get(..data_len))
+    else {
+        return Err(ClientError::InvalidPadLength(pad_length).into());
+    };
 
     unpack_response(data)
 }
 
-#[instrument(ret, level = "debug")]
+#[instrument(level = "debug", skip_all, err)]
 fn decrypt_blob(blob: &DpapiBlob, key: &GroupKeyEnvelope) -> Result<Vec<u8>> {
     let kek = get_kek(key, &blob.key_identifier)?;
 
@@ -147,7 +157,7 @@ fn decrypt_blob(blob: &DpapiBlob, key: &GroupKeyEnvelope) -> Result<Vec<u8>> {
     )?)
 }
 
-#[instrument(ret, level = "debug")]
+#[instrument(level = "debug", fields(data_len = data.len()), skip_all, err)]
 fn encrypt_blob(
     data: &[u8],
     key: &GroupKeyEnvelope,
@@ -188,7 +198,7 @@ struct GetKeyArgs<'server, 'a> {
     l1: i32,
     l2: i32,
     username: Username,
-    password: Secret<String>,
+    password: SecretString,
     negotiate_config: NegotiateConfig,
     network_client: &'a mut dyn AsyncNetworkClient,
 }
@@ -324,7 +334,7 @@ pub struct CryptUnprotectSecretArgs<'server, 'blob, 'username, 'a> {
     /// Username to encrypt the DPAPI blob.
     pub username: &'username str,
     /// User's password.
-    pub password: Secret<String>,
+    pub password: SecretString,
     /// Client's computer name.
     pub client_computer_name: Option<String>,
     /// Network client for communicating with the KDC.
@@ -352,7 +362,7 @@ pub async fn n_crypt_unprotect_secret<T: Transport>(
         kerberos_config,
         network_client,
     }: CryptUnprotectSecretArgs<'_, '_, '_, '_>,
-) -> Result<Secret<Vec<u8>>> {
+) -> Result<SecretSlice<u8>> {
     let dpapi_blob = DpapiBlob::decode(blob)?;
     let target_sd = dpapi_blob.protection_descriptor.get_target_sd()?;
     let username = Username::parse(username)
@@ -382,7 +392,7 @@ pub async fn n_crypt_unprotect_secret<T: Transport>(
 /// Arguments for `n_crypt_protect_secret` function.
 pub struct CryptProtectSecretArgs<'server, 'username, 'a> {
     /// Secret to encrypt.
-    pub data: Secret<Vec<u8>>,
+    pub data: SecretSlice<u8>,
     /// User's SID.
     pub sid: String,
     /// Root key id.
@@ -394,7 +404,7 @@ pub struct CryptProtectSecretArgs<'server, 'username, 'a> {
     /// Username to encrypt the DPAPI blob.
     pub username: &'username str,
     /// User's password.
-    pub password: Secret<String>,
+    pub password: SecretString,
     /// Client's computer name.
     pub client_computer_name: Option<String>,
     /// Network client for communicating with the KDC.
@@ -452,5 +462,5 @@ pub async fn n_crypt_protect_secret<T: Transport>(
 
     debug!("Successfully requested root key");
 
-    encrypt_blob(data.as_ref(), &root_key, descriptor)
+    encrypt_blob(data.expose_secret(), &root_key, descriptor)
 }

@@ -9,8 +9,8 @@ use picky_asn1::wrapper::{
     ExplicitContextTag4, ExplicitContextTag5, ExplicitContextTag6, ExplicitContextTag7, ExplicitContextTag9,
     ExplicitContextTag10, ExplicitContextTag12, IntegerAsn1, OctetStringAsn1, Optional,
 };
-use picky_krb::constants::error_codes::{KDC_ERR_PREAUTH_FAILED, KDC_ERR_PREAUTH_REQUIRED};
-use picky_krb::constants::etypes::AES256_CTS_HMAC_SHA1_96;
+use picky_krb::constants::error_codes::{KDC_ERR_PREAUTH_FAILED, KDC_ERR_PREAUTH_REQUIRED, KRB_AP_ERR_SKEW};
+use picky_krb::constants::etypes::{AES128_CTS_HMAC_SHA1_96, AES256_CTS_HMAC_SHA1_96};
 use picky_krb::constants::key_usages::{
     AS_REP_ENC, TGS_REP_ENC_SESSION_KEY, TGS_REP_ENC_SUB_KEY, TGS_REQ_PA_DATA_AP_REQ_AUTHENTICATOR, TICKET_REP,
 };
@@ -29,8 +29,9 @@ use picky_krb::messages::{
     KrbErrorInner, TgsRep, TgsReq,
 };
 use rand::rngs::{StdRng, SysRng};
-use rand_core::{Rng as _, SeedableRng as _, TryRng as _};
+use rand_core::{Rng as _, SeedableRng as _};
 use sspi::kerberos::KERBEROS_VERSION;
+use sspi::log_capture::LogCapture;
 use time::{Duration, OffsetDateTime};
 
 pub(crate) const MAX_TIME_SKEW: StdDuration = StdDuration::from_secs(3);
@@ -46,12 +47,56 @@ pub(crate) const SERVER_COMPUTER_NAME: &str = "WIN-956CQOSSJTF.example.com";
 )]
 const AES256_ENC_TYPE: u8 = AES256_CTS_HMAC_SHA1_96 as u8;
 
+/// `AES128_CTS_HMAC_SHA1_96` cast to `u8` for use in ASN.1 encoding.
+#[expect(
+    clippy::as_conversions,
+    reason = "AES128_CTS_HMAC_SHA1_96 constant fits in u8 by definition"
+)]
+const AES128_ENC_TYPE: u8 = AES128_CTS_HMAC_SHA1_96 as u8;
+
 /// Represents user credentials in the internal KDC database.
 pub(crate) struct PasswordCreds {
     /// User's password.
     pub password: Vec<u8>,
     /// Salt for deriving the encryption key.
     pub salt: String,
+}
+
+/// Wire-level salt advertisement, independent of the key used by the mock KDC.
+#[derive(Clone)]
+pub(crate) enum SaltHint {
+    Absent,
+    MissingField,
+    Explicit(String),
+    /// Advertises the salt for an `aes128-cts-hmac-sha1-96` key, as a KDC does for an account that has no AES256 key.
+    Aes128Explicit(String),
+}
+
+impl SaltHint {
+    fn padata(&self) -> Vec<PaData> {
+        let salt_field = |salt: &String| {
+            Some(ExplicitContextTag1::from(KerberosStringAsn1::from(
+                IA5String::from_string(salt.clone()).unwrap(),
+            )))
+        };
+        let (etype, salt) = match self {
+            Self::Absent => return Vec::new(),
+            Self::MissingField => (AES256_ENC_TYPE, None),
+            Self::Explicit(salt) => (AES256_ENC_TYPE, salt_field(salt)),
+            Self::Aes128Explicit(salt) => (AES128_ENC_TYPE, salt_field(salt)),
+        };
+        vec![PaData {
+            padata_type: ExplicitContextTag1::from(IntegerAsn1::from(PA_ETYPE_INFO2_TYPE.to_vec())),
+            padata_data: ExplicitContextTag2::from(OctetStringAsn1::from(
+                picky_asn1_der::to_vec(&Asn1SequenceOf::from(vec![EtypeInfo2Entry {
+                    etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![etype])),
+                    salt: Optional::from(salt),
+                    s2kparams: Optional::from(None),
+                }]))
+                .unwrap(),
+            )),
+        }]
+    }
 }
 
 /// Represents user name in the internal KDC database.
@@ -107,6 +152,25 @@ pub(crate) struct KdcMock {
     users: HashMap<UserName, PasswordCreds>,
     /// Incoming Kerberos messages validators.
     validators: Validators,
+    clock_offset: Duration,
+    reject_valid_preauth_with_skew: bool,
+    /// Whether to omit PA-ETYPE-INFO2 from the AS-REP, as MIT and Heimdal KDCs do.
+    omit_as_rep_etype_info2: bool,
+    /// Whether the AS-REP enc-part is an EncTGSRepPart, as the MIT KDC encodes it.
+    tgs_rep_enc_part_in_as_rep: bool,
+    /// Whether the AS-REP carries a nonce that differs from the one of the AS-REQ.
+    wrong_as_rep_nonce: bool,
+    /// Whether the KDC answers an AS-REQ without pre-authentication with the AS-REP, as for an account that
+    /// does not require Kerberos pre-authentication.
+    no_preauth_required: bool,
+    /// Whether the user has only an `aes128-cts-hmac-sha1-96` key: the hints and the AS-REP use it.
+    aes128_user_key: bool,
+    /// The encryption type of the session key in the service tickets.
+    /// The service decides it, not the TGT.
+    service_session_key_type: Option<CipherSuite>,
+    preauth_salt_hint: Option<SaltHint>,
+    as_rep_salt_hint: Option<SaltHint>,
+    as_rep_encryption_salt: Option<String>,
 }
 
 impl KdcMock {
@@ -130,11 +194,102 @@ impl KdcMock {
             keys,
             users,
             validators,
+            clock_offset: Duration::ZERO,
+            reject_valid_preauth_with_skew: false,
+            omit_as_rep_etype_info2: false,
+            tgs_rep_enc_part_in_as_rep: false,
+            wrong_as_rep_nonce: false,
+            no_preauth_required: false,
+            aes128_user_key: false,
+            service_session_key_type: None,
+            preauth_salt_hint: None,
+            as_rep_salt_hint: None,
+            as_rep_encryption_salt: None,
         }
     }
 
-    fn make_err<const ERROR_CODE: u32>(sname: PrincipalName, realm: Realm, salt: Option<String>) -> KrbError {
-        let current_date = OffsetDateTime::now_utc();
+    pub(crate) fn with_clock_offset(mut self, clock_offset: Duration) -> Self {
+        self.clock_offset = clock_offset;
+        self
+    }
+
+    pub(crate) fn reject_valid_preauth_with_skew(mut self) -> Self {
+        self.reject_valid_preauth_with_skew = true;
+        self
+    }
+
+    /// Sends the PA-ETYPE-INFO2 in the pre-authentication error only, not in the AS-REP.
+    pub(crate) fn omit_as_rep_etype_info2(mut self) -> Self {
+        self.omit_as_rep_etype_info2 = true;
+        self
+    }
+
+    /// Encodes the AS-REP enc-part as an EncTGSRepPart (APPLICATION 26).
+    pub(crate) fn tgs_rep_enc_part_in_as_rep(mut self) -> Self {
+        self.tgs_rep_enc_part_in_as_rep = true;
+        self
+    }
+
+    /// Issues service tickets with an AES128 session key, as for a service account that has no AES256 key.
+    pub(crate) fn aes128_service_session_key(mut self) -> Self {
+        self.service_session_key_type = Some(CipherSuite::Aes128CtsHmacSha196);
+        self
+    }
+
+    /// Replies to an AS-REQ without pre-authentication with the AS-REP.
+    pub(crate) fn no_preauth_required(mut self) -> Self {
+        self.no_preauth_required = true;
+        self
+    }
+
+    /// Gives the user an AES128 key only: the pre-authentication error and the AS-REP use `aes128-cts-hmac-sha1-96`.
+    pub(crate) fn aes128_user_key(mut self) -> Self {
+        self.aes128_user_key = true;
+        self
+    }
+
+    /// Replies to the AS-REQ with the nonce of another request.
+    pub(crate) fn wrong_as_rep_nonce(mut self) -> Self {
+        self.wrong_as_rep_nonce = true;
+        self
+    }
+
+    pub(crate) fn with_preauth_salt_hint(mut self, hint: SaltHint) -> Self {
+        self.preauth_salt_hint = Some(hint);
+        self
+    }
+
+    pub(crate) fn with_as_rep_salt_hint(mut self, hint: SaltHint) -> Self {
+        self.as_rep_salt_hint = Some(hint);
+        self
+    }
+
+    pub(crate) fn with_as_rep_encryption_salt(mut self, salt: &str) -> Self {
+        self.as_rep_encryption_salt = Some(salt.to_owned());
+        self
+    }
+
+    fn make_err<const ERROR_CODE: u32>(
+        sname: PrincipalName,
+        realm: Realm,
+        salt: Option<String>,
+        clock_offset: Duration,
+    ) -> KrbError {
+        Self::make_err_with_salt_hint::<ERROR_CODE>(
+            sname,
+            realm,
+            &salt.map(SaltHint::Explicit).unwrap_or(SaltHint::Absent),
+            clock_offset,
+        )
+    }
+
+    fn make_err_with_salt_hint<const ERROR_CODE: u32>(
+        sname: PrincipalName,
+        realm: Realm,
+        salt_hint: &SaltHint,
+        clock_offset: Duration,
+    ) -> KrbError {
+        let current_date = OffsetDateTime::now_utc() + clock_offset;
         // https://www.rfc-editor.org/rfc/rfc4120#section-5.2.4
         // Microseconds    ::= INTEGER (0..999999)
         let microseconds = current_date.microsecond().min(999_999);
@@ -153,28 +308,15 @@ impl KdcMock {
             sname: ExplicitContextTag10::from(sname),
             e_text: Optional::from(None),
             e_data: Optional::from(Some(ExplicitContextTag12::from(OctetStringAsn1::from(
-                picky_asn1_der::to_vec(&Asn1SequenceOf::from(if let Some(salt) = salt {
-                    vec![
-                        PaData {
-                            padata_type: ExplicitContextTag1::from(IntegerAsn1::from(PA_ETYPE_INFO2_TYPE.to_vec())),
-                            padata_data: ExplicitContextTag2::from(OctetStringAsn1::from(
-                                picky_asn1_der::to_vec(&Asn1SequenceOf::from(vec![EtypeInfo2Entry {
-                                    etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![AES256_ENC_TYPE])),
-                                    salt: Optional::from(Some(ExplicitContextTag1::from(KerberosStringAsn1::from(
-                                        IA5String::from_string(salt).unwrap(),
-                                    )))),
-                                    s2kparams: Optional::from(None),
-                                }]))
-                                .unwrap(),
-                            )),
-                        },
-                        PaData {
+                picky_asn1_der::to_vec(&Asn1SequenceOf::from({
+                    let mut padata = salt_hint.padata();
+                    if !matches!(salt_hint, SaltHint::Absent) {
+                        padata.push(PaData {
                             padata_type: ExplicitContextTag1::from(IntegerAsn1::from(PA_ENC_TIMESTAMP.to_vec())),
                             padata_data: ExplicitContextTag2::from(OctetStringAsn1::from(Vec::new())),
-                        },
-                    ]
-                } else {
-                    Vec::new()
+                        });
+                    }
+                    padata
                 }))
                 .unwrap(),
             )))),
@@ -186,13 +328,25 @@ impl KdcMock {
         sname: PrincipalName,
         realm: Realm,
         pa_datas: &Asn1SequenceOf<PaData>,
+        clock_offset: Duration,
+        salt_hint: &SaltHint,
     ) -> Result<Vec<u8>, KrbError> {
         macro_rules! err_preauth {
             (failed) => {
-                Self::make_err::<{ KDC_ERR_PREAUTH_FAILED }>(sname.clone(), realm.clone(), Some(creds.salt.clone()))
+                Self::make_err_with_salt_hint::<{ KDC_ERR_PREAUTH_FAILED }>(
+                    sname.clone(),
+                    realm.clone(),
+                    salt_hint,
+                    clock_offset,
+                )
             };
             (required) => {
-                Self::make_err::<{ KDC_ERR_PREAUTH_REQUIRED }>(sname.clone(), realm.clone(), Some(creds.salt.clone()))
+                Self::make_err_with_salt_hint::<{ KDC_ERR_PREAUTH_REQUIRED }>(
+                    sname.clone(),
+                    realm.clone(),
+                    salt_hint,
+                    clock_offset,
+                )
             };
         }
 
@@ -223,13 +377,13 @@ impl KdcMock {
         )
         .map_err(|_| err_preauth!(failed))?;
 
-        let kdc_timestamp = OffsetDateTime::now_utc();
+        let kdc_timestamp = OffsetDateTime::now_utc() + clock_offset;
         let client_timestamp = OffsetDateTime::try_from(timestamp.patimestamp.0.0)
             .map_err(|_| err_preauth!(failed))
             .map_err(|_| err_preauth!(failed))?;
 
-        if client_timestamp > kdc_timestamp || kdc_timestamp - client_timestamp > MAX_TIME_SKEW {
-            return Err(err_preauth!(failed));
+        if (client_timestamp - kdc_timestamp).abs() > MAX_TIME_SKEW {
+            return Err(Self::make_err::<{ KRB_AP_ERR_SKEW }>(sname, realm, None, clock_offset));
         }
 
         Ok(key)
@@ -237,6 +391,7 @@ impl KdcMock {
 
     fn make_ticket(
         realm: KerberosStringAsn1,
+        session_key_type: u8,
         session_key: Vec<u8>,
         service_key: &[u8],
         kdc_options: KerberosFlags,
@@ -249,7 +404,7 @@ impl KdcMock {
         let ticket_enc_part = EncTicketPart::from(EncTicketPartInner {
             flags: ExplicitContextTag0::from(kdc_options.clone()),
             key: ExplicitContextTag1::from(EncryptionKey {
-                key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![18])),
+                key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![session_key_type])),
                 key_value: ExplicitContextTag1::from(OctetStringAsn1::from(session_key)),
             }),
             crealm: ExplicitContextTag2::from(realm.clone()),
@@ -308,7 +463,7 @@ impl KdcMock {
             from: _,
             till: _,
             rtime: _,
-            nonce: _,
+            nonce,
             etype: _,
             addresses: _,
             enc_authorization_data: _,
@@ -326,36 +481,78 @@ impl KdcMock {
             .users
             .get(&username)
             .expect("user's credentials is not found in KDC database");
+        let default_hint = if self.aes128_user_key {
+            SaltHint::Aes128Explicit(creds.salt.clone())
+        } else {
+            SaltHint::Explicit(creds.salt.clone())
+        };
+        let preauth_salt_hint = self.preauth_salt_hint.clone().unwrap_or_else(|| default_hint.clone());
 
-        Self::validate_timestamp(
-            creds,
-            sname.clone(),
-            realm.clone(),
-            &padata
+        let has_timestamp = padata.0.as_ref().is_some_and(|pa_datas| {
+            pa_datas
                 .0
-                .ok_or_else(|| {
-                    Self::make_err::<{ KDC_ERR_PREAUTH_REQUIRED }>(sname.clone(), realm, Some(creds.salt.clone()))
-                })?
-                .0,
-        )?;
+                .iter()
+                .any(|pa_data| pa_data.padata_type.0.0 == PA_ENC_TIMESTAMP)
+        });
+        if !(self.no_preauth_required && !has_timestamp) {
+            Self::validate_timestamp(
+                creds,
+                sname.clone(),
+                realm.clone(),
+                &padata
+                    .0
+                    .ok_or_else(|| {
+                        Self::make_err_with_salt_hint::<{ KDC_ERR_PREAUTH_REQUIRED }>(
+                            sname.clone(),
+                            realm.clone(),
+                            &preauth_salt_hint,
+                            self.clock_offset,
+                        )
+                    })?
+                    .0,
+                self.clock_offset,
+                &preauth_salt_hint,
+            )?;
+        }
+
+        if self.reject_valid_preauth_with_skew {
+            return Err(Self::make_err::<{ KRB_AP_ERR_SKEW }>(
+                sname,
+                realm,
+                None,
+                self.clock_offset,
+            ));
+        }
 
         let cipher = CipherSuite::Aes256CtsHmacSha196.cipher();
 
         let mut rng = StdRng::try_from_rng(&mut SysRng).unwrap();
         let mut session_key = vec![0; cipher.key_size()];
         rng.fill_bytes(&mut session_key);
+        LogCapture::record_secret("TGT session key", &session_key);
 
-        let initial_key = cipher
-            .generate_key_from_password(&creds.password, creds.salt.as_bytes())
+        let (user_cipher, user_etype) = if self.aes128_user_key {
+            (CipherSuite::Aes128CtsHmacSha196.cipher(), AES128_ENC_TYPE)
+        } else {
+            (CipherSuite::Aes256CtsHmacSha196.cipher(), AES256_ENC_TYPE)
+        };
+        let initial_key = user_cipher
+            .generate_key_from_password(
+                &creds.password,
+                self.as_rep_encryption_salt.as_deref().unwrap_or(&creds.salt).as_bytes(),
+            )
             .unwrap();
 
         let auth_time = OffsetDateTime::now_utc();
         let end_time = auth_time + Duration::days(1);
         let realm = Realm::from(IA5String::from_string(self.realm.clone()).unwrap());
 
-        let nonce = rng.try_next_u32().unwrap();
+        let mut nonce = nonce.0;
+        if self.wrong_as_rep_nonce {
+            *nonce.0.last_mut().expect("the nonce is not empty") ^= 1;
+        }
 
-        let as_rep_enc_part = EncAsRepPart::from(EncKdcRepPart {
+        let enc_kdc_rep_part = EncKdcRepPart {
             key: ExplicitContextTag0::from(EncryptionKey {
                 key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![AES256_ENC_TYPE])),
                 key_value: ExplicitContextTag1::from(OctetStringAsn1::from(session_key.to_vec())),
@@ -366,7 +563,8 @@ impl KdcMock {
                     auth_time - Duration::hours(1),
                 ))),
             }])),
-            nonce: ExplicitContextTag2::from(IntegerAsn1::from(nonce.to_be_bytes().to_vec())),
+            // RFC 4120 3.1.3: the KDC copies the nonce of the request.
+            nonce: ExplicitContextTag2::from(nonce),
             key_expiration: Optional::from(None),
             flags: ExplicitContextTag4::from(kdc_options.0.clone()),
             auth_time: ExplicitContextTag5::from(KerberosTime::from(GeneralizedTime::from(auth_time))),
@@ -377,35 +575,28 @@ impl KdcMock {
             sname: ExplicitContextTag10::from(sname.clone()),
             caddr: Optional::from(None),
             encrypted_pa_data: Optional::from(None),
-        });
-        let as_rep_enc_data = cipher
-            .encrypt(
-                &initial_key,
-                AS_REP_ENC,
-                &picky_asn1_der::to_vec(&as_rep_enc_part).unwrap(),
-            )
-            .unwrap();
+        };
+        let as_rep_enc_part = if self.tgs_rep_enc_part_in_as_rep {
+            picky_asn1_der::to_vec(&EncTgsRepPart::from(enc_kdc_rep_part))
+        } else {
+            picky_asn1_der::to_vec(&EncAsRepPart::from(enc_kdc_rep_part))
+        }
+        .unwrap();
+        let as_rep_enc_data = user_cipher.encrypt(&initial_key, AS_REP_ENC, &as_rep_enc_part).unwrap();
+
+        let reply_hint = self.as_rep_salt_hint.clone().unwrap_or(default_hint);
+        let etype_info2 = (!self.omit_as_rep_etype_info2 && !matches!(reply_hint, SaltHint::Absent))
+            .then(|| ExplicitContextTag2::from(Asn1SequenceOf::from(reply_hint.padata())));
 
         Ok(AsRep::from(KdcRep {
             pvno: ExplicitContextTag0::from(IntegerAsn1::from(vec![KERBEROS_VERSION])),
             msg_type: ExplicitContextTag1::from(IntegerAsn1::from(vec![AS_REP_MSG_TYPE])),
-            padata: Optional::from(Some(ExplicitContextTag2::from(Asn1SequenceOf::from(vec![PaData {
-                padata_type: ExplicitContextTag1::from(IntegerAsn1::from(PA_ETYPE_INFO2_TYPE.to_vec())),
-                padata_data: ExplicitContextTag2::from(OctetStringAsn1::from(
-                    picky_asn1_der::to_vec(&Asn1SequenceOf::from(vec![EtypeInfo2Entry {
-                        etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![AES256_ENC_TYPE])),
-                        salt: Optional::from(Some(ExplicitContextTag1::from(KerberosStringAsn1::from(
-                            IA5String::from_string(creds.salt.clone()).unwrap(),
-                        )))),
-                        s2kparams: Optional::from(None),
-                    }]))
-                    .unwrap(),
-                )),
-            }])))),
+            padata: Optional::from(etype_info2),
             crealm: ExplicitContextTag3::from(realm.clone()),
             cname: ExplicitContextTag4::from(username.0.clone()),
             ticket: ExplicitContextTag5::from(Self::make_ticket(
                 realm,
+                AES256_ENC_TYPE,
                 session_key,
                 service_key,
                 kdc_options.0,
@@ -413,7 +604,7 @@ impl KdcMock {
                 username.0,
             )),
             enc_part: ExplicitContextTag6::from(EncryptedData {
-                etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![AES256_ENC_TYPE])),
+                etype: ExplicitContextTag0::from(IntegerAsn1::from(vec![user_etype])),
                 kvno: Optional::from(None),
                 cipher: ExplicitContextTag2::from(OctetStringAsn1::from(as_rep_enc_data)),
             }),
@@ -428,10 +619,10 @@ impl KdcMock {
     ) -> Result<(Vec<u8>, PrincipalName, i32), KrbError> {
         macro_rules! err_preauth {
             (failed) => {
-                Self::make_err::<{ KDC_ERR_PREAUTH_FAILED }>(sname.clone(), realm.clone(), None)
+                Self::make_err::<{ KDC_ERR_PREAUTH_FAILED }>(sname.clone(), realm.clone(), None, self.clock_offset)
             };
             (required) => {
-                Self::make_err::<{ KDC_ERR_PREAUTH_REQUIRED }>(sname.clone(), realm.clone(), None)
+                Self::make_err::<{ KDC_ERR_PREAUTH_REQUIRED }>(sname.clone(), realm.clone(), None, self.clock_offset)
             };
         }
 
@@ -494,6 +685,19 @@ impl KdcMock {
         )
         .expect("Authenticator decoding should not fail");
 
+        if self.clock_offset != Duration::ZERO {
+            let client_time = OffsetDateTime::try_from(authenticator.0.ctime.0.0.clone()).unwrap();
+            let kdc_time = OffsetDateTime::now_utc() + self.clock_offset;
+            if (client_time - kdc_time).abs() > MAX_TIME_SKEW {
+                return Err(Self::make_err::<{ KRB_AP_ERR_SKEW }>(
+                    sname,
+                    realm,
+                    None,
+                    self.clock_offset,
+                ));
+            }
+        }
+
         Ok(if let Some(key) = authenticator.0.subkey.0 {
             (key.0.key_value.0.0, cname.0, TGS_REP_ENC_SUB_KEY)
         } else {
@@ -521,7 +725,7 @@ impl KdcMock {
             from: _,
             till: _,
             rtime: _,
-            nonce: _,
+            nonce,
             etype: _,
             addresses: _,
             enc_authorization_data: _,
@@ -535,7 +739,14 @@ impl KdcMock {
             realm.clone(),
             &padata
                 .0
-                .ok_or_else(|| Self::make_err::<{ KDC_ERR_PREAUTH_REQUIRED }>(sname.clone(), realm.clone(), None))?
+                .ok_or_else(|| {
+                    Self::make_err::<{ KDC_ERR_PREAUTH_REQUIRED }>(
+                        sname.clone(),
+                        realm.clone(),
+                        None,
+                        self.clock_offset,
+                    )
+                })?
                 .0,
         )?;
 
@@ -572,19 +783,25 @@ impl KdcMock {
                 .to_vec()
         };
 
+        // The reply is encrypted with the key of the TGT, the service ticket session key has its own type.
         let cipher = CipherSuite::Aes256CtsHmacSha196.cipher();
+        let session_key_suite = self
+            .service_session_key_type
+            .clone()
+            .unwrap_or(CipherSuite::Aes256CtsHmacSha196);
+        let session_key_type = u8::from(&session_key_suite);
 
         let mut rng = StdRng::try_from_rng(&mut SysRng).unwrap();
-        let mut session_key = vec![0; cipher.key_size()];
+        let mut session_key = vec![0; session_key_suite.cipher().key_size()];
         rng.fill_bytes(&mut session_key);
-        let nonce = rng.next_u32();
+        LogCapture::record_secret("service ticket session key", &session_key);
 
         let auth_time = OffsetDateTime::now_utc();
         let end_time = auth_time + Duration::days(1);
 
         let tgs_rep_enc_part = EncTgsRepPart::from(EncKdcRepPart {
             key: ExplicitContextTag0::from(EncryptionKey {
-                key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![AES256_ENC_TYPE])),
+                key_type: ExplicitContextTag0::from(IntegerAsn1::from(vec![session_key_type])),
                 key_value: ExplicitContextTag1::from(OctetStringAsn1::from(session_key.to_vec())),
             }),
             last_req: ExplicitContextTag1::from(LastReq::from(vec![LastReqInner {
@@ -593,7 +810,8 @@ impl KdcMock {
                     auth_time - Duration::hours(1),
                 ))),
             }])),
-            nonce: ExplicitContextTag2::from(IntegerAsn1::from(nonce.to_be_bytes().to_vec())),
+            // RFC 4120 3.3.3: the KDC copies the nonce of the request.
+            nonce: ExplicitContextTag2::from(nonce.0),
             key_expiration: Optional::from(None),
             flags: ExplicitContextTag4::from(kdc_options.0.clone()),
             auth_time: ExplicitContextTag5::from(KerberosTime::from(GeneralizedTime::from(auth_time))),
@@ -621,6 +839,7 @@ impl KdcMock {
             cname: ExplicitContextTag4::from(cname.clone()),
             ticket: ExplicitContextTag5::from(Self::make_ticket(
                 realm,
+                session_key_type,
                 session_key,
                 &ticket_enc_key,
                 kdc_options.0,
@@ -633,5 +852,22 @@ impl KdcMock {
                 cipher: ExplicitContextTag2::from(OctetStringAsn1::from(tgs_rep_enc_data)),
             }),
         }))
+    }
+
+    /// Dispatches the raw AS-REQ or TGS-REQ message to the corresponding method and performs the exchange.
+    pub(crate) fn exchange(&self, data: &[u8]) -> Result<Vec<u8>, sspi::Error> {
+        Ok(if let Ok(as_req) = picky_asn1_der::from_bytes(data) {
+            match self.as_exchange(as_req) {
+                Ok(as_rep) => picky_asn1_der::to_vec(&as_rep)?,
+                Err(krb_err) => picky_asn1_der::to_vec(&krb_err)?,
+            }
+        } else if let Ok(tgs_req) = picky_asn1_der::from_bytes(data) {
+            match self.tgs_exchange(tgs_req) {
+                Ok(tgs_rep) => picky_asn1_der::to_vec(&tgs_rep)?,
+                Err(krb_err) => picky_asn1_der::to_vec(&krb_err)?,
+            }
+        } else {
+            panic!("Invalid KDC message: {:?}", data);
+        })
     }
 }

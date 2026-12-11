@@ -4,12 +4,14 @@ use byteorder::{LittleEndian, WriteBytesExt};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
 
-use crate::crypto::Rc4;
+use crate::crypto::{HASH_SIZE, Rc4};
 use crate::ntlm::messages::computations::*;
 use crate::ntlm::messages::{
     CLIENT_SEAL_MAGIC, CLIENT_SIGN_MAGIC, MessageFields, MessageTypes, NTLM_SIGNATURE, SERVER_SEAL_MAGIC,
     SERVER_SIGN_MAGIC,
 };
+use secrecy::{ExposeSecret, SecretSlice};
+
 use crate::ntlm::{
     AuthIdentityBuffers, AuthenticateMessage, ENCRYPTED_RANDOM_SESSION_KEY_SIZE, MESSAGE_INTEGRITY_CHECK_SIZE, Mic,
     NegotiateFlags, Ntlm, NtlmState, SESSION_KEY_SIZE,
@@ -123,6 +125,10 @@ pub(crate) fn write_authenticate(
         ntlm_v2_hash.as_ref(),
         challenge_message.timestamp,
     )?;
+    let nt_proof = nt_challenge_response
+        .first_chunk::<HASH_SIZE>()
+        .copied()
+        .expect("NTLMv2 response starts with the NT proof");
     context.flags = get_flags(context, credentials);
 
     let session_key = if context.flags.contains(NegotiateFlags::NTLM_SSP_NEGOTIATE_KEY_EXCH) {
@@ -170,18 +176,20 @@ pub(crate) fn write_authenticate(
     context.send_signing_key = generate_signing_key(session_key.as_ref(), CLIENT_SIGN_MAGIC);
     context.recv_signing_key = generate_signing_key(session_key.as_ref(), SERVER_SIGN_MAGIC);
     context.send_sealing_key = Some(Rc4::new(
-        generate_signing_key(session_key.as_ref(), CLIENT_SEAL_MAGIC).as_ref(),
+        generate_signing_key(session_key.as_ref(), CLIENT_SEAL_MAGIC).expose_secret(),
     ));
     context.recv_sealing_key = Some(Rc4::new(
-        generate_signing_key(session_key.as_ref(), SERVER_SEAL_MAGIC).as_ref(),
+        generate_signing_key(session_key.as_ref(), SERVER_SEAL_MAGIC).expose_secret(),
     ));
-    context.session_key = Some(session_key);
+    context.session_key = Some(SecretSlice::from(session_key.to_vec()));
 
     context.authenticate_message = Some(AuthenticateMessage::new(
         message,
         Some(mic),
         target_info,
         client_challenge,
+        nt_proof,
+        challenge_message.timestamp,
         Some(encrypted_session_key),
     ));
     context.state = NtlmState::Final;

@@ -4,6 +4,7 @@ use std::str;
 
 use dpapi_transport::GetSessionTokenFn;
 use ffi_types::Uuid as CUuid;
+use secrecy::SecretString;
 use url::Url;
 use uuid::Uuid;
 
@@ -53,14 +54,21 @@ pub(super) unsafe fn session_token_fn(get_session_token: CGetSessionTokenFn) -> 
                 )));
             }
 
-            str::from_utf8(&token_buf[..usize::try_from(token_len).unwrap()])
-                .map(|token| token.to_owned())
-                .map_err(|err| {
-                    Error::new(
-                        ErrorKind::InvalidData,
-                        format!("session token must be UTF-8 valid data but it is not: {err:?}"),
-                    )
-                })
+            let token_len = usize::try_from(token_len)
+                .map_err(|err| Error::new(ErrorKind::InvalidData, format!("invalid token length: {err:?}")))?;
+            let Some(token_bytes) = token_buf.get(..token_len) else {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "token length exceeds the buffer size",
+                ));
+            };
+
+            str::from_utf8(token_bytes).map(SecretString::from).map_err(|err| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!("session token must be UTF-8 valid data but it is not: {err:?}"),
+                )
+            })
         })
     })
 }

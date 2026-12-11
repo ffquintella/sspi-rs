@@ -12,6 +12,7 @@ use dpapi::{CryptProtectSecretArgs, CryptUnprotectSecretArgs, Error};
 use dpapi_native_transport::NativeTransport;
 use dpapi_transport::ProxyOptions;
 use ffi_types::common::{Dword, LpByte, LpCByte, LpCStr, LpCUuid, LpDword};
+use secrecy::ExposeSecret;
 use tokio::runtime::Builder;
 use url::Url;
 use uuid::Uuid;
@@ -385,13 +386,13 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
             }
         };
 
-        if secret_data.as_ref().is_empty() {
+        if secret_data.expose_secret().is_empty() {
             error!("Decrypted secret is empty.");
             return NTE_INTERNAL_ERROR;
         }
 
         // SAFETY: Memory allocation is safe.
-        let secret_buf = unsafe { libc::malloc(secret_data.as_ref().len()).cast::<u8>() };
+        let secret_buf = unsafe { libc::malloc(secret_data.expose_secret().len()).cast::<u8>() };
         if secret_buf.is_null() {
             error!("Failed to allocate memory for the output DPAPI blob: blob buf pointer is NULL.");
             return NTE_NO_MEMORY;
@@ -400,8 +401,8 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
         // SAFETY:
         // - `secret_buf` is guaranteed to be non-null due to the prior check.
         // - `secret_buf` points to allocated, properly aligned, not-empty bytes range.
-        let buf = unsafe { from_raw_parts_mut(secret_buf, secret_data.as_ref().len()) };
-        buf.copy_from_slice(secret_data.as_ref());
+        let buf = unsafe { from_raw_parts_mut(secret_buf, secret_data.expose_secret().len()) };
+        buf.copy_from_slice(secret_data.expose_secret());
 
         // SAFETY: `secret` is guaranteed to be non-null due to the prior check.
         unsafe {
@@ -410,7 +411,7 @@ pub unsafe extern "system" fn DpapiUnprotectSecret(
 
         // SAFETY: `secret_len` is guaranteed to be non-null due to the prior check.
         unsafe {
-            *secret_len = try_execute!(secret_data.as_ref().len().try_into(), NTE_INTERNAL_ERROR);
+            *secret_len = try_execute!(secret_data.expose_secret().len().try_into(), NTE_INTERNAL_ERROR);
         }
 
         ERROR_SUCCESS
@@ -444,19 +445,17 @@ pub unsafe extern "system" fn DpapiFree(buf: LpCByte) -> u32 {
     reason = "undocumented unsafe is acceptable in tests"
 )]
 mod tests {
-    //! This tests simulate `DpapiProtectSecret`, `DpapiUnprotectSecret`, and `DpapiFree` function calls.
-    //! It's better to run them using Miri: https://github.com/rust-lang/miri.
-    //! cargo +nightly miri test
+    //! These tests simulate `DpapiProtectSecret`, `DpapiUnprotectSecret`, and `DpapiFree` function calls.
+    //! Run them under [Miri](https://github.com/rust-lang/miri): `cargo +nightly miri test`.
     //!
-    //! Note: this tests aim to check only the FFI functions implementation.
-    //! Checking the correctness of DPAPI functions is not a goal of these tests.
+    //! They check only the FFI layer, not the correctness of the DPAPI functions.
 
     use std::ptr::{null, null_mut};
 
     use super::*;
 
-    #[test]
-    fn test_dpapi_protect_secret() {
+    /// Protects and unprotects a secret. A null `proxy_url` with no token callback means no proxy.
+    fn protect_unprotect_round_trip(proxy_url: *const u8, get_session_token: Option<GetSessionTokenFn>) {
         let secret = b"secret-to-encrypt";
         let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
         let sid = "S-1-5-21-1485435871-894665558-560847465-1104\0";
@@ -476,8 +475,8 @@ mod tests {
                 username.as_ptr(),
                 password.as_ptr(),
                 null(),
-                null(),
-                None,
+                proxy_url,
+                get_session_token,
                 &mut blob,
                 &mut blob_len,
             )
@@ -498,8 +497,8 @@ mod tests {
                 username.as_ptr(),
                 password.as_ptr(),
                 null(),
-                null(),
-                None,
+                proxy_url,
+                get_session_token,
                 &mut decrypted_secret,
                 &mut secret_len,
             )
@@ -514,61 +513,14 @@ mod tests {
     }
 
     #[test]
+    fn test_dpapi_protect_secret() {
+        protect_unprotect_round_trip(null(), None);
+    }
+
+    #[test]
     fn test_dpapi_protect_secret_proxied() {
-        let secret = b"secret-to-encrypt";
-        let secret_len: u32 = secret.len().try_into().expect("secret length must fit into u32");
-        let sid = "S-1-5-21-1485435871-894665558-560847465-1104\0";
-        let server = "win-956cqossjtf.tbt.com\0";
-        let username = "t2@tbt.com\0";
-        let password = "qqqQQQ111!!!\0";
         let proxy_url = "ws://dg.tbt.com:7171/\0";
-        let mut blob: LpByte = null_mut();
-        let mut blob_len = 0;
 
-        let result = unsafe {
-            DpapiProtectSecret(
-                secret.as_ptr(),
-                secret_len,
-                sid.as_ptr(),
-                null(),
-                server.as_ptr(),
-                username.as_ptr(),
-                password.as_ptr(),
-                null(),
-                proxy_url.as_ptr(),
-                Some(api::get_session_token),
-                &mut blob,
-                &mut blob_len,
-            )
-        };
-
-        assert_eq!(result, ERROR_SUCCESS);
-        assert!(!blob.is_null());
-        assert!(blob_len > 0);
-
-        let mut decrypted_secret: LpByte = null_mut();
-        let mut secret_len = 0;
-
-        let result = unsafe {
-            DpapiUnprotectSecret(
-                blob,
-                blob_len,
-                server.as_ptr(),
-                username.as_ptr(),
-                password.as_ptr(),
-                null(),
-                proxy_url.as_ptr(),
-                Some(api::get_session_token),
-                &mut decrypted_secret,
-                &mut secret_len,
-            )
-        };
-
-        assert_eq!(result, ERROR_SUCCESS);
-        assert!(!decrypted_secret.is_null());
-        assert!(secret_len > 0);
-
-        unsafe { DpapiFree(blob) };
-        unsafe { DpapiFree(decrypted_secret) };
+        protect_unprotect_round_trip(proxy_url.as_ptr(), Some(api::get_session_token));
     }
 }

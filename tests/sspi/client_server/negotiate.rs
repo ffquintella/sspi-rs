@@ -1,10 +1,12 @@
+use secrecy::SecretString;
 use sspi::builders::{AcquireCredentialsHandle, WithoutCredentialUse};
 use sspi::credssp::SspiContext;
+use sspi::log_capture::LogCapture;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
     AcquireCredentialsHandleResult, AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, Credentials,
-    DataRepresentation, InitializeSecurityContextResult, Negotiate, NegotiateConfig, Secret, SecurityBuffer,
-    SecurityStatus, ServerRequestFlags, Sspi, Username,
+    DataRepresentation, InitializeSecurityContextResult, Negotiate, NegotiateConfig, SecurityBuffer, SecurityStatus,
+    ServerRequestFlags, Sspi, Username,
 };
 
 use crate::client_server::{TARGET_NAME, test_encryption, test_rpc_request_encryption, test_stream_buffer_encryption};
@@ -12,12 +14,17 @@ use crate::client_server::{TARGET_NAME, test_encryption, test_rpc_request_encryp
 const CLIENT_COMPUTER_NAME: &str = "DESKTOP-IHPPQ95.example.com";
 
 fn run_spnego_ntlm(target_name: Option<&str>, username: &str, password: &str, mic_expected: bool) {
+    let capture = LogCapture::start(tracing::Level::DEBUG);
+    if !password.is_empty() {
+        LogCapture::record_secret("password", password.as_bytes());
+    }
+
     let ntlm_config = NtlmConfig {
         client_computer_name: Some(CLIENT_COMPUTER_NAME.to_owned()),
     };
     let credentials = Credentials::AuthIdentity(AuthIdentity {
         username: Username::parse(username).unwrap(),
-        password: Secret::from(password.to_owned()),
+        password: SecretString::from(password),
     });
 
     let mut client = SspiContext::Negotiate(
@@ -112,6 +119,7 @@ fn run_spnego_ntlm(target_name: Option<&str>, username: &str, password: &str, mi
             test_stream_buffer_encryption(&mut client, &mut server);
             test_rpc_request_encryption(&mut client, &mut server);
 
+            capture.assert_no_secrets();
             return;
         }
     }

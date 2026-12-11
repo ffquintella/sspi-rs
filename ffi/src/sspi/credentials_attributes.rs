@@ -2,20 +2,22 @@ use std::mem::size_of;
 use std::ptr::NonNull;
 use std::slice::from_raw_parts;
 
+use ffi_types::sspi::SecWChar;
+pub use ffi_types::sspi::{SecPkgCredentialsKdcProxySettingsW, SecPkgCredentialsKdcUrlA, SecPkgCredentialsKdcUrlW};
 use libc::c_void;
+use secrecy::SecretString;
 use sspi::{Error, ErrorKind, Result};
 
-use super::sspi_data_types::{SecChar, SecWChar};
 use super::utils::hostname;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct KdcProxySettings {
     pub proxy_server: String,
     #[allow(dead_code)]
-    pub client_tls_cred: Option<String>,
+    pub client_tls_cred: Option<SecretString>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct CredentialsAttributes {
     pub package_list: Option<String>,
     pub kdc_url: Option<String>,
@@ -52,16 +54,6 @@ impl CredentialsAttributes {
             hostname()
         }
     }
-}
-
-#[repr(C)]
-pub struct SecPkgCredentialsKdcProxySettingsW {
-    pub version: u32,
-    pub flags: u32,
-    pub proxy_server_offset: u16,
-    pub proxy_server_length: u16,
-    pub client_tls_cred_offset: u16,
-    pub client_tls_cred_length: u16,
 }
 
 /// Extracts [KdcProxySettings].
@@ -135,7 +127,7 @@ pub unsafe fn extract_kdc_proxy_settings(p_buffer: NonNull<c_void>) -> Result<Kd
 
         let client_tls_cred = String::from_utf16(client_tls_cred_data)?;
 
-        Some(client_tls_cred)
+        Some(SecretString::from(client_tls_cred))
     } else {
         None
     };
@@ -144,14 +136,4 @@ pub unsafe fn extract_kdc_proxy_settings(p_buffer: NonNull<c_void>) -> Result<Kd
         proxy_server,
         client_tls_cred,
     })
-}
-
-#[repr(C)]
-pub struct SecPkgCredentialsKdcUrlA {
-    pub kdc_url: *mut SecChar,
-}
-
-#[repr(C)]
-pub struct SecPkgCredentialsKdcUrlW {
-    pub kdc_url: *mut SecWChar,
 }

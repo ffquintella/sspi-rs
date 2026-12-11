@@ -2,7 +2,7 @@ use alloc::borrow::ToOwned;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::{fmt, mem};
+use core::fmt;
 
 use crypto_bigint::BoxedUint;
 use dpapi_core::str::{encode_utf16_le, read_c_str_utf16_le, str_utf16_len};
@@ -11,6 +11,7 @@ use dpapi_core::{
     OtherErr, ReadCursor, StaticName, WriteCursor, cast_int, cast_length, compute_padding, decode_uuid, encode_uuid,
     ensure_size, read_padding, write_padding,
 };
+use secrecy::{ExposeSecret, SecretSlice};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -318,16 +319,14 @@ impl FfcdhParameters {
 }
 
 fn pad_key_buffer(key_length: usize, buf: &mut Vec<u8>) -> EncodeResult<()> {
-    if buf.len() > key_length {
+    let Some(padding_len) = key_length.checked_sub(buf.len()) else {
         return Err(EncodeError::other("key", "key is bigger then specified key length"));
-    }
+    };
 
-    let mut key = vec![0; key_length];
+    let mut key = vec![0; padding_len];
+    key.extend_from_slice(buf);
 
-    let start = key_length - buf.len();
-    key[start..].copy_from_slice(buf);
-
-    mem::swap(&mut key, buf);
+    *buf = key;
 
     Ok(())
 }
@@ -338,7 +337,7 @@ impl arbitrary::Arbitrary<'_> for FfcdhParameters {
         let field_order = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
         let generator = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
 
-        let bits = field_order.bits().max(generator.bits());
+        let bits = field_order.bit_width().max(generator.bit_width());
 
         Ok(Self {
             key_length: bits.div_ceil(8),
@@ -365,8 +364,8 @@ impl Encode for FfcdhParameters {
         dst.write_slice(Self::MAGIC);
         dst.write_u32(self.key_length);
 
-        if self.key_length < self.field_order.bits().div_ceil(8u32)
-            || self.key_length < self.generator.bits().div_ceil(8u32)
+        if self.key_length < self.field_order.bit_width().div_ceil(8u32)
+            || self.key_length < self.generator.bit_width().div_ceil(8u32)
         {
             return Err(EncodeError::invalid_field("FfcdhParameters", "key_length", "too small"));
         }
@@ -461,7 +460,9 @@ impl arbitrary::Arbitrary<'_> for FfcdhKey {
         let generator = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
         let public_key = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
 
-        let bits = field_order.bits().max(generator.bits().max(public_key.bits()));
+        let bits = field_order
+            .bit_width()
+            .max(generator.bit_width().max(public_key.bit_width()));
 
         Ok(Self {
             key_length: bits.div_ceil(8),
@@ -484,9 +485,9 @@ impl Encode for FfcdhKey {
 
         dst.write_u32(self.key_length);
 
-        if self.key_length < self.field_order.bits().div_ceil(8)
-            || self.key_length < self.generator.bits().div_ceil(8)
-            || self.key_length < self.public_key.bits().div_ceil(8)
+        if self.key_length < self.field_order.bit_width().div_ceil(8)
+            || self.key_length < self.generator.bit_width().div_ceil(8)
+            || self.key_length < self.public_key.bit_width().div_ceil(8)
         {
             return Err(EncodeError::invalid_field("FfcdhKey", "key_length", "too small"));
         }
@@ -611,7 +612,7 @@ impl arbitrary::Arbitrary<'_> for EcdhKey {
         let x = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
         let y = BoxedUint::from_be_slice_vartime(u.arbitrary()?);
 
-        let bits = x.bits().max(y.bits());
+        let bits = x.bit_width().max(y.bit_width());
 
         Ok(Self {
             curve: u.arbitrary()?,
@@ -634,7 +635,7 @@ impl Encode for EcdhKey {
 
         dst.write_u32(self.key_length);
 
-        if self.key_length < self.x.bits().div_ceil(8) || self.key_length < self.y.bits().div_ceil(8) {
+        if self.key_length < self.x.bit_width().div_ceil(8) || self.key_length < self.y.bit_width().div_ceil(8) {
             return Err(EncodeError::invalid_field("EcdhKey", "key_length", "too small"));
         }
 
@@ -837,10 +838,15 @@ impl DecodeOwned for KeyIdentifier {
     }
 }
 
+#[cfg(feature = "arbitrary")]
+fn arbitrary_secret_slice(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<SecretSlice<u8>> {
+    u.arbitrary::<Vec<u8>>().map(SecretSlice::from)
+}
+
 /// [Group Key Envelope](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gkdi/192c061c-e740-4aa0-ab1d-6954fb3e58f7)
 ///
 /// The following specifies the format and field descriptions for the Group Key Envelope structure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct GroupKeyEnvelope {
     /// A 32-bit unsigned integer. Bit 31 (LSB) MUST be set to 1 when this structure is being used to
@@ -881,10 +887,34 @@ pub struct GroupKeyEnvelope {
     /// This field MUST be the forest name of the server in DNS format.
     pub forest_name: String,
     /// An L1 seed key ADM element in binary form.
-    pub l1_key: Vec<u8>,
+    #[cfg_attr(feature = "arbitrary", arbitrary(with = arbitrary_secret_slice))]
+    pub l1_key: SecretSlice<u8>,
     /// The L2 seed key ADM element or the group public key ADM element with group key identifier in binary form.
-    pub l2_key: Vec<u8>,
+    #[cfg_attr(feature = "arbitrary", arbitrary(with = arbitrary_secret_slice))]
+    pub l2_key: SecretSlice<u8>,
 }
+
+impl PartialEq for GroupKeyEnvelope {
+    fn eq(&self, other: &Self) -> bool {
+        self.flags == other.flags
+            && self.l0 == other.l0
+            && self.l1 == other.l1
+            && self.l2 == other.l2
+            && self.root_key_identifier == other.root_key_identifier
+            && self.kdf_alg == other.kdf_alg
+            && self.kdf_parameters == other.kdf_parameters
+            && self.secret_algorithm == other.secret_algorithm
+            && self.secret_parameters == other.secret_parameters
+            && self.private_key_length == other.private_key_length
+            && self.public_key_length == other.public_key_length
+            && self.domain_name == other.domain_name
+            && self.forest_name == other.forest_name
+            && self.l1_key.expose_secret() == other.l1_key.expose_secret()
+            && self.l2_key.expose_secret() == other.l2_key.expose_secret()
+    }
+}
+
+impl Eq for GroupKeyEnvelope {}
 
 impl GroupKeyEnvelope {
     // The following magic value is defined in the Microsoft documentation:
@@ -937,8 +967,8 @@ impl Encode for GroupKeyEnvelope {
         dst.write_u32(cast_length!("GroupKeyEnvelope", "", self.secret_parameters.len())?);
         dst.write_u32(self.private_key_length);
         dst.write_u32(self.public_key_length);
-        dst.write_u32(cast_length!("GroupKeyEnvelope", "", self.l1_key.len())?);
-        dst.write_u32(cast_length!("GroupKeyEnvelope", "", self.l2_key.len())?);
+        dst.write_u32(cast_length!("GroupKeyEnvelope", "", self.l1_key.expose_secret().len())?);
+        dst.write_u32(cast_length!("GroupKeyEnvelope", "", self.l2_key.expose_secret().len())?);
         dst.write_u32(cast_length!("GroupKeyEnvelope", "", encoded_domain_name_len)?);
         dst.write_u32(cast_length!("GroupKeyEnvelope", "", encoded_forest_name_len)?);
 
@@ -948,8 +978,8 @@ impl Encode for GroupKeyEnvelope {
         dst.write_slice(&self.secret_parameters);
         encode_utf16_le(&self.domain_name, dst);
         encode_utf16_le(&self.forest_name, dst);
-        dst.write_slice(&self.l1_key);
-        dst.write_slice(&self.l2_key);
+        dst.write_slice(self.l1_key.expose_secret());
+        dst.write_slice(self.l2_key.expose_secret());
 
         Ok(())
     }
@@ -971,8 +1001,8 @@ impl Encode for GroupKeyEnvelope {
             + self.secret_parameters.len()
             + encoded_domain_name_len
             + encoded_forest_name_len
-            + self.l1_key.len()
-            + self.l2_key.len()
+            + self.l1_key.expose_secret().len()
+            + self.l2_key.expose_secret().len()
     }
 }
 
@@ -1040,10 +1070,10 @@ impl DecodeOwned for GroupKeyEnvelope {
         let forest_name = read_c_str_utf16_le(forest_len, src)?;
 
         ensure_size!(in: src, size: l1_key_len);
-        let l1_key = src.read_slice(l1_key_len).to_vec();
+        let l1_key = SecretSlice::from(src.read_slice(l1_key_len).to_vec());
 
         ensure_size!(in: src, size: l2_key_len);
-        let l2_key = src.read_slice(l2_key_len).to_vec();
+        let l2_key = SecretSlice::from(src.read_slice(l2_key_len).to_vec());
 
         Ok(Self {
             flags,
